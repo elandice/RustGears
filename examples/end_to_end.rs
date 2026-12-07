@@ -12,6 +12,10 @@
 use rustgears::data::datasets;
 use rustgears::prelude::*;
 
+// 큰 버퍼를 재사용하는 할당기 (특히 Windows에서 학습 속도 차이가 큼: `rustgears::alloc` 문서 참고)
+#[global_allocator]
+static ALLOC: rustgears::alloc::PooledAllocator = rustgears::alloc::PooledAllocator;
+
 /// 3개 클래스 분류를 위한 다층 퍼셉트론(MLP) 모델 빌더 함수.
 fn build_mlp() -> Sequential {
     Sequential::new()

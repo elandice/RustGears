@@ -366,9 +366,56 @@ impl LayerNorm {
 impl Module for LayerNorm {
     fn forward(&self, x: &Tensor) -> Tensor {
         assert_eq!(x.shape().last(), Some(&self.dim), "LayerNorm last dimension mismatch");
-        let mean = x.mean_dim(-1, true);
-        let var = x.var_dim(-1, true);
-        x.sub(&mean).div(&var.add_scalar(self.eps).sqrt()).mul(&self.gamma).add(&self.beta)
+        // 평균·분산·정규화·아핀을 행마다 한 번에 계산하는 융합 연산 (텐서 연산 8개를 엮으면 중간 버퍼가 8개 생김)
+        let (d, eps) = (self.dim, self.eps);
+        let xd = x.data();
+        let mut y = vec![0.0f32; xd.len()];
+        let mut xhat = vec![0.0f32; xd.len()];
+        let mut inv_std = vec![0.0f32; xd.len() / d];
+        {
+            let (gamma, beta) = (self.gamma.data(), self.beta.data());
+            for (((yr, hr), xr), inv) in y.chunks_exact_mut(d).zip(xhat.chunks_exact_mut(d)).zip(xd.chunks_exact(d)).zip(&mut inv_std) {
+                let mean = lane_sum(xr, |v| v) / d as f32;
+                let var = lane_sum(xr, |v| (v - mean) * (v - mean)) / d as f32;
+                *inv = 1.0 / (var + eps).sqrt();
+                for j in 0..d {
+                    hr[j] = (xr[j] - mean) * *inv;
+                    yr[j] = hr[j] * gamma[j] + beta[j];
+                }
+            }
+        }
+        drop(xd);
+        let gamma_t = self.gamma.clone();
+        Tensor::from_op(
+            y,
+            x.shape().to_vec(),
+            x.device(),
+            vec![x.clone(), self.gamma.clone(), self.beta.clone()],
+            "LayerNormBackward",
+            Box::new(move |g| {
+                let gamma = gamma_t.data();
+                let mut dx = vec![0.0f32; g.len()];
+                let mut dgamma = vec![0.0f32; d];
+                let mut dbeta = vec![0.0f32; d];
+                for (((dxr, gr), hr), &inv) in dx.chunks_exact_mut(d).zip(g.chunks_exact(d)).zip(xhat.chunks_exact(d)).zip(&inv_std) {
+                    // gh = dL/dx̂, dx = (gh - mean(gh) - x̂ * mean(gh * x̂)) / std
+                    let (mut sum_gh, mut sum_ghh) = (0.0f32, 0.0f32);
+                    for j in 0..d {
+                        let gh = gr[j] * gamma[j];
+                        dxr[j] = gh;
+                        sum_gh += gh;
+                        sum_ghh += gh * hr[j];
+                        dgamma[j] += gr[j] * hr[j];
+                        dbeta[j] += gr[j];
+                    }
+                    let (mean_gh, mean_ghh) = (sum_gh / d as f32, sum_ghh / d as f32);
+                    for j in 0..d {
+                        dxr[j] = (dxr[j] - mean_gh - hr[j] * mean_ghh) * inv;
+                    }
+                }
+                vec![Some(dx), Some(dgamma), Some(dbeta)]
+            }),
+        )
     }
 
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
@@ -378,6 +425,18 @@ impl Module for LayerNorm {
     fn name(&self) -> String {
         format!("LayerNorm({})", self.dim)
     }
+}
+
+/// `f(x)`의 합계를 8개 누적기로 나눠 구합니다 (순차 합산과 달리 SIMD로 벡터화됨).
+fn lane_sum(xs: &[f32], f: impl Fn(f32) -> f32) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (chunks, rest) = xs.as_chunks::<8>();
+    for chunk in chunks {
+        for (a, &v) in acc.iter_mut().zip(chunk) {
+            *a += f(v);
+        }
+    }
+    acc.iter().sum::<f32>() + rest.iter().map(|&v| f(v)).sum::<f32>()
 }
 
 /// 평균 제곱근 레이어 정규화 (Root Mean Square Layer Normalization: RMSNorm).

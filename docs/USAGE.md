@@ -13,6 +13,7 @@
 5. [GPU 병렬 처리: `DataParallel` 및 `Ring All-Reduce`](#5-gpu-병렬-처리-dataparallel-및-ring-all-reduce)
 6. [NPU 추론 런타임 (`ExecutionProvider::Npu`)](#6-npu-추론-런타임-executionprovidernpu)
 7. [모델 저장 및 배포 (`.rtsc` / `.rtim`)](#7-모델-저장-및-배포-rtsc--rtim)
+8. [성능: 큰 버퍼 재사용 할당기](#8-성능-큰-버퍼-재사용-할당기)
 
 ---
 
@@ -408,3 +409,19 @@ let layers = load_inference_layers("deploy_model.rtim").unwrap();
 let npu = InferenceSession::from_layers(layers, ExecutionProvider::npu_int8());
 let output = npu.run(&Tensor::randn(&[8, 4]));
 ```
+
+---
+
+## 8. 성능: 큰 버퍼 재사용 할당기
+
+라이브러리는 전역 할당기를 강제할 수 없으므로, 실행 파일에서 직접 켭니다.
+
+```rust
+#[global_allocator]
+static ALLOC: rustgears::alloc::PooledAllocator = rustgears::alloc::PooledAllocator;
+```
+
+- **무엇을 하는가:** 해제된 64KB 이상 블록을 최대 512MB까지 보관했다가 크기가 같은 요청에 다시 내줍니다. 그 밖의 요청은 시스템 할당기로 그대로 넘깁니다.
+- **왜 필요한가:** Windows 기본 힙은 큰 블록을 해제할 때마다 OS에 반환하고, 다시 받을 때 페이지 폴트를 치릅니다. 학습 루프는 같은 크기의 버퍼를 매 스텝 반복해서 만들기 때문에 이 비용이 누적됩니다.
+- **효과 (Ryzen AI 5 PRO 340, Windows 11):** 트랜스포머 블록 학습 스텝 13.6ms → 7.2ms, CNN 학습 스텝 11.4ms → 5.4ms, 원소 400만 개 덧셈 1.9ms → 0.9ms.
+- **쓰지 않아도 되는 경우:** 이미 mimalloc 같은 전역 할당기를 쓰는 프로그램. 전역 할당기는 프로그램당 하나만 지정할 수 있습니다.

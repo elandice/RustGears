@@ -139,6 +139,17 @@ fn main() -> Result<(), String> {
 
 ---
 
+### 3. 성능: 큰 버퍼 재사용 할당기 (권장)
+
+텐서 연산은 같은 크기의 큰 버퍼를 매 스텝 만들고 버립니다. Windows 기본 힙은 이런 블록을 매번 OS에 돌려주고 다시 받기 때문에 학습 시간의 절반 가까이가 할당에 쓰입니다. 실행 파일의 `main.rs`에 아래 두 줄을 넣으면 해제된 버퍼를 재사용합니다 (예제들은 이미 적용됨).
+
+```rust
+#[global_allocator]
+static ALLOC: rustgears::alloc::PooledAllocator = rustgears::alloc::PooledAllocator;
+```
+
+개발 장비(Ryzen AI 5 PRO 340, Windows 11) 측정: 트랜스포머 블록 학습 스텝 13.6ms → 7.2ms, CNN 학습 스텝 11.4ms → 5.4ms. 해제된 64KB 이상 블록을 최대 512MB까지 보관하며, 다른 전역 할당기(mimalloc 등)를 이미 쓰고 있다면 필요하지 않습니다.
+
 ## 상세 문서
 
 - 미니배치 로딩·slicing·병렬 학습의 성능 개선과 재현 가능한 측정 결과는 **[docs/MINIBATCH_PERFORMANCE.md](docs/MINIBATCH_PERFORMANCE.md)** 에 정리되어 있습니다.

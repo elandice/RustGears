@@ -10,6 +10,7 @@
 //! * **현대적인 모델 유틸리티** – Safetensors 가중치 호환, RoPE가 적용된 캐시 기반 인과적(causal) 어텐션, 제한 대기열 배치 프리페칭, `AdaptiveAvgPool2d`, `ConvTranspose2d`, `ModelEMA`, 콘솔 프로그레스 바.
 //! * **NPU 추론 런타임** – 학습된 모델을 [`InferenceSession`](inference::InferenceSession)으로 내보내고, 연산자 융합(`Linear/Conv2d + BatchNorm + Activation`) 및 대칭적 **INT8 / FP16** 시스톨릭 어레이 양자화가 적용된 [`ExecutionProvider::Npu`](inference::ExecutionProvider::Npu)에서 고속 추론 가능.
 
+pub mod alloc;
 pub mod autograd;
 pub mod data;
 pub mod device;

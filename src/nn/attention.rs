@@ -180,7 +180,8 @@ impl MultiHeadAttention {
     fn attend(&self, x: &Tensor, q: &Tensor, k: &Tensor, v: &Tensor, position_offset: usize) -> Tensor {
         let (b, t, d) = (x.shape()[0], x.shape()[1], self.d_model);
         let (h, dh, key_t) = (self.heads, d / self.heads, k.shape()[1]);
-        let mut scores = q.bmm(&k.transpose(1, 2)).mul_scalar(1.0 / (dh as f32).sqrt());
+        // 스케일은 점수(`t x key_t`)보다 작은 q(`t x dh`)에 미리 곱함
+        let mut scores = q.mul_scalar(1.0 / (dh as f32).sqrt()).bmm(&k.transpose(1, 2));
         if self.causal && t > 1 {
             let mut mask = vec![0.0; t * key_t];
             for i in 0..t {

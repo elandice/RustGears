@@ -10,6 +10,10 @@
 use rustgears::data::datasets;
 use rustgears::prelude::*;
 
+// 큰 버퍼를 재사용하는 할당기 (특히 Windows에서 학습 속도 차이가 큼: `rustgears::alloc` 문서 참고)
+#[global_allocator]
+static ALLOC: rustgears::alloc::PooledAllocator = rustgears::alloc::PooledAllocator;
+
 fn main() {
     println!("=== RustGears CNN Training + NPU INT8 Deployment ===");
     // 난수 재현성을 위한 시드 설정

@@ -2,7 +2,7 @@
 
 use super::{shape, Tensor};
 use crate::autograd;
-use crate::device::cpu::{cpu_matmul_into, cpu_matmul_nt_add_into, cpu_matmul_serial};
+use crate::device::cpu::{cpu_matmul_into, cpu_matmul_nt_add_into, cpu_matmul_serial, cpu_matmul_tn, MATMUL_PAR_THRESHOLD};
 use crate::device::{BinaryOp, Device, UnaryOp};
 use crate::kernels;
 use rayon::prelude::*;
@@ -310,22 +310,23 @@ impl Tensor {
             unary_name(op),
             Box::new(move |g| {
                 let xd = x.data();
+                let big = g.len() >= 32 * 1024;
                 let grad = if matches!(op, UnaryOp::Relu) {
-                    if g.len() >= 32 * 1024 {
-                        g.par_iter()
-                            .zip(xd.par_iter())
-                            .map(|(&gv, &xv)| if xv > 0.0 { gv } else { 0.0 })
-                            .collect()
+                    let d = |(&gv, &xv): (&f32, &f32)| if xv > 0.0 { gv } else { 0.0 };
+                    if big {
+                        g.par_iter().zip(xd.par_iter()).map(d).collect()
                     } else {
-                        g.iter()
-                            .zip(xd.iter())
-                            .map(|(&gv, &xv)| if xv > 0.0 { gv } else { 0.0 })
-                            .collect()
+                        g.iter().zip(xd.iter()).map(d).collect()
                     }
-                } else if needs_y {
-                    g.iter().enumerate().map(|(i, &gv)| gv * op.derivative(xd[i], yc[i])).collect()
                 } else {
-                    g.iter().enumerate().map(|(i, &gv)| gv * op.derivative(xd[i], 0.0)).collect()
+                    // 출력값을 쓰지 않는 연산에는 y 자리에 x를 넘김 (derivative가 무시함)
+                    let ys: &[f32] = if needs_y { &yc } else { &xd };
+                    let d = |((&gv, &xv), &yv): ((&f32, &f32), &f32)| gv * op.derivative(xv, yv);
+                    if big {
+                        g.par_iter().zip(xd.par_iter()).zip(ys.par_iter()).map(d).collect()
+                    } else {
+                        g.iter().zip(xd.iter()).zip(ys.iter()).map(d).collect()
+                    }
                 };
                 vec![Some(grad)]
             }),
@@ -374,36 +375,35 @@ impl Tensor {
     // ------------------------------------------------------------------
 
     /// 행렬 곱셈 연산:
-    /// `[m, k] @ [k, n]`, `[b, m, k] @ [k, n]`, `[b, m, k] @ [b, k, n]`, `[k] @ [k, n]`을 지원합니다.
+    /// `[..., k] @ [k, n]`, `[b, m, k] @ [b, k, n]`, `[k] @ [k, n]`을 지원합니다.
     pub fn matmul(&self, other: &Tensor) -> Tensor {
         match (self.ndim(), other.ndim()) {
-            (2, 2) => self.mm(other),
+            (a, 2) if a >= 2 => self.mm(other),
             (1, 2) => {
                 let k = self.shape()[0];
                 let n = other.shape()[1];
                 self.reshape(&[1, k]).mm(other).reshape(&[n])
-            }
-            (3, 2) => {
-                let (b, m, k) = (self.shape()[0], self.shape()[1], self.shape()[2]);
-                let n = other.shape()[1];
-                self.reshape(&[b * m, k]).mm(other).reshape(&[b, m, n])
             }
             (3, 3) => self.bmm(other),
             (a, b) => panic!("matmul: unsupported ranks {a} and {b} (shapes {:?}, {:?})", self.shape(), other.shape()),
         }
     }
 
+    /// `[..., k] @ [k, n] -> [..., n]`: 앞쪽 차원들은 복사 없이 행으로 펼쳐 한 번의 행렬 곱으로 처리합니다.
     fn mm(&self, other: &Tensor) -> Tensor {
         assert_same_device(self, other, "matmul");
-        let (m, k) = (self.shape()[0], self.shape()[1]);
+        let lead = &self.shape()[..self.ndim() - 1];
+        let (m, k) = (lead.iter().product::<usize>(), self.shape()[self.ndim() - 1]);
         let (k2, n) = (other.shape()[0], other.shape()[1]);
+        let mut out_shape = lead.to_vec();
+        out_shape.push(n);
         assert_eq!(k, k2, "matmul: shape mismatch {:?} @ {:?}", self.shape(), other.shape());
         let be = self.backend();
         let out = with_pair(self, other, |a, b| be.matmul(a, b, m, k, n));
         let (a, b) = (self.clone(), other.clone());
         Tensor::from_op(
             out,
-            vec![m, n],
+            out_shape,
             self.device(),
             vec![self.clone(), other.clone()],
             "MmBackward",
@@ -413,8 +413,12 @@ impl Tensor {
                     be.matmul(g, &bt, m, n, k)
                 });
                 let gb = b.requires_grad().then(|| {
-                    let at = shape::transpose2d(&a.data(), m, k);
-                    be.matmul(&at, g, k, m, n)
+                    if a.device() == Device::Cpu {
+                        cpu_matmul_tn(&a.data(), g, m, k, n)
+                    } else {
+                        let at = shape::transpose2d(&a.data(), m, k);
+                        be.matmul(&at, g, k, m, n)
+                    }
                 });
                 vec![ga, gb]
             }),
@@ -429,7 +433,17 @@ impl Tensor {
         let (bs2, k2, n) = (other.shape()[0], other.shape()[1], other.shape()[2]);
         assert!(bs == bs2 && k == k2, "bmm: shape mismatch {:?} @ {:?}", self.shape(), other.shape());
         let be = self.backend();
+        // CPU에서는 배치 항목을 결과 버퍼에 직접 쓰고, 전체 연산량이 크면 항목 단위로 병렬 처리
+        let on_cpu = self.device() == Device::Cpu;
+        let parallel = bs > 1 && bs * m * k * n >= MATMUL_PAR_THRESHOLD;
         let out = with_pair(self, other, |a, b| {
+            if on_cpu {
+                let mut out = vec![0.0; bs * m * n];
+                for_each_batch(&mut out, m * n, parallel, || (), |_, i, c| {
+                    cpu_matmul_into(&a[i * m * k..(i + 1) * m * k], &b[i * k * n..(i + 1) * k * n], c, m, k, n);
+                });
+                return out;
+            }
             let mut out = Vec::with_capacity(bs * m * n);
             for i in 0..bs {
                 out.extend(be.matmul(&a[i * m * k..(i + 1) * m * k], &b[i * k * n..(i + 1) * k * n], m, k, n));
@@ -446,6 +460,27 @@ impl Tensor {
             Box::new(move |g| {
                 let ad = a.data();
                 let bd = b.data();
+                if on_cpu {
+                    // dA = G @ B^T, dB = A^T @ G: 전치는 스레드별 재사용 버퍼에, 결과는 출력 버퍼에 직접 씀
+                    let (ad, bd): (&[f32], &[f32]) = (&ad, &bd);
+                    let ga = a.requires_grad().then(|| {
+                        let mut ga = vec![0.0; bs * m * k];
+                        for_each_batch(&mut ga, m * k, parallel, || vec![0.0; k * n], |bt, i, out| {
+                            shape::transpose2d_into(&bd[i * k * n..(i + 1) * k * n], k, n, bt);
+                            cpu_matmul_into(&g[i * m * n..(i + 1) * m * n], bt, out, m, n, k);
+                        });
+                        ga
+                    });
+                    let gb = b.requires_grad().then(|| {
+                        let mut gb = vec![0.0; bs * k * n];
+                        for_each_batch(&mut gb, k * n, parallel, || vec![0.0; m * k], |at, i, out| {
+                            shape::transpose2d_into(&ad[i * m * k..(i + 1) * m * k], m, k, at);
+                            cpu_matmul_into(at, &g[i * m * n..(i + 1) * m * n], out, k, m, n);
+                        });
+                        gb
+                    });
+                    return vec![ga, gb];
+                }
                 let mut ga = a.requires_grad().then(|| Vec::with_capacity(bs * m * k));
                 let mut gb = b.requires_grad().then(|| Vec::with_capacity(bs * k * n));
                 for i in 0..bs {
@@ -570,11 +605,18 @@ impl Tensor {
         let (outer, size, inner) = shape::split_at_dim(self.shape(), d);
         let x = self.data();
         let mut out = vec![0.0; outer * inner];
-        for o in 0..outer {
-            for j in 0..size {
-                let base = (o * size + j) * inner;
-                for i in 0..inner {
-                    out[o * inner + i] += x[base + i];
+        if inner == 1 && size > 0 {
+            // 마지막 차원 축소: 행마다 연속 구간을 그대로 합산 (LayerNorm 등의 주 경로)
+            for (dst, row) in out.iter_mut().zip(x.chunks_exact(size)) {
+                *dst = row.iter().sum();
+            }
+        } else {
+            for o in 0..outer {
+                for j in 0..size {
+                    let base = (o * size + j) * inner;
+                    for i in 0..inner {
+                        out[o * inner + i] += x[base + i];
+                    }
                 }
             }
         }
@@ -593,10 +635,16 @@ impl Tensor {
             "SumDimBackward",
             Box::new(move |g| {
                 let mut gx = vec![0.0; outer * size * inner];
-                for o in 0..outer {
-                    for j in 0..size {
-                        let base = (o * size + j) * inner;
-                        gx[base..base + inner].copy_from_slice(&g[o * inner..(o + 1) * inner]);
+                if inner == 1 && size > 0 {
+                    for (row, &gv) in gx.chunks_exact_mut(size).zip(g) {
+                        row.fill(gv);
+                    }
+                } else {
+                    for o in 0..outer {
+                        for j in 0..size {
+                            let base = (o * size + j) * inner;
+                            gx[base..base + inner].copy_from_slice(&g[o * inner..(o + 1) * inner]);
+                        }
                     }
                 }
                 vec![Some(gx)]
@@ -622,7 +670,7 @@ impl Tensor {
         let d = self.dim_index(dim);
         let (outer, size, inner) = shape::split_at_dim(self.shape(), d);
         let y = softmax_raw(&self.data(), outer, size, inner);
-        let yc = y.clone();
+        let yc = if autograd::is_grad_enabled() && self.requires_grad() { y.clone() } else { Vec::new() };
         Tensor::from_op(
             y,
             self.shape().to_vec(),
@@ -631,6 +679,20 @@ impl Tensor {
             "SoftmaxBackward",
             Box::new(move |g| {
                 let mut gx = vec![0.0; g.len()];
+                if inner == 1 && size > 0 {
+                    let row = |((gxr, gr), yr): ((&mut [f32], &[f32]), &[f32])| {
+                        let dot: f32 = gr.iter().zip(yr).map(|(a, b)| a * b).sum();
+                        for ((dst, &gv), &yv) in gxr.iter_mut().zip(gr).zip(yr) {
+                            *dst = yv * (gv - dot);
+                        }
+                    };
+                    if g.len() >= 32 * 1024 {
+                        gx.par_chunks_mut(size).zip(g.par_chunks(size)).zip(yc.par_chunks(size)).for_each(row);
+                    } else {
+                        gx.chunks_mut(size).zip(g.chunks(size)).zip(yc.chunks(size)).for_each(row);
+                    }
+                    return vec![Some(gx)];
+                }
                 for o in 0..outer {
                     for i in 0..inner {
                         let idx = |j: usize| (o * size + j) * inner + i;
@@ -920,9 +982,46 @@ impl Tensor {
     }
 }
 
+/// `out`을 `item` 크기 조각으로 나눠 `f(상태, 조각 번호, 조각)`을 실행합니다 (`parallel`이면 Rayon으로).
+/// `init`은 스레드별 임시 상태(전치 버퍼 등)를 만듭니다.
+fn for_each_batch<S>(
+    out: &mut [f32],
+    item: usize,
+    parallel: bool,
+    init: impl Fn() -> S + Sync + Send,
+    f: impl Fn(&mut S, usize, &mut [f32]) + Sync + Send,
+) {
+    if parallel {
+        out.par_chunks_mut(item.max(1)).enumerate().for_each_init(init, |state, (i, chunk)| f(state, i, chunk));
+    } else {
+        let mut state = init();
+        for (i, chunk) in out.chunks_mut(item.max(1)).enumerate() {
+            f(&mut state, i, chunk);
+        }
+    }
+}
+
 /// 최댓값을 감산하여 오버플로를 방지하는 수치적으로 안정적인 소프트맥스 원시 계산 함수
 pub(crate) fn softmax_raw(x: &[f32], outer: usize, size: usize, inner: usize) -> Vec<f32> {
     let mut y = vec![0.0; x.len()];
+    if inner == 1 && size > 0 {
+        // 마지막 차원 소프트맥스(어텐션, 분류기): 행 단위로 독립이라 큰 입력은 병렬 처리
+        let row = |(yr, xr): (&mut [f32], &[f32])| {
+            let mx = xr.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut s = 0.0;
+            for (yv, &xv) in yr.iter_mut().zip(xr) {
+                *yv = (xv - mx).exp();
+                s += *yv;
+            }
+            yr.iter_mut().for_each(|v| *v /= s);
+        };
+        if x.len() >= 32 * 1024 {
+            y.par_chunks_mut(size).zip(x.par_chunks(size)).for_each(row);
+        } else {
+            y.chunks_mut(size).zip(x.chunks(size)).for_each(row);
+        }
+        return y;
+    }
     for o in 0..outer {
         for i in 0..inner {
             let idx = |j: usize| (o * size + j) * inner + i;

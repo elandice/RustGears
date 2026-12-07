@@ -9,6 +9,10 @@
 use rustgears::data::datasets;
 use rustgears::prelude::*;
 
+// 큰 버퍼를 재사용하는 할당기 (특히 Windows에서 학습 속도 차이가 큼: `rustgears::alloc` 문서 참고)
+#[global_allocator]
+static ALLOC: rustgears::alloc::PooledAllocator = rustgears::alloc::PooledAllocator;
+
 /// 정수 시퀀스를 오름차순으로 정렬하는 소형 트랜스포머 인코더 모델.
 struct SortTransformer {
     tok_emb: Embedding,

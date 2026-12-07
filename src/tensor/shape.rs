@@ -76,12 +76,21 @@ pub fn permute(data: &[f32], shape: &[usize], perm: &[usize]) -> (Vec<f32>, Vec<
     let in_str = strides(shape);
     let eff: Vec<usize> = perm.iter().map(|&p| in_str[p]).collect();
     let total = data.len();
+    if n == 0 || total == 0 {
+        return (data.to_vec(), out_shape);
+    }
     let mut out = Vec::with_capacity(total);
     let mut idx = vec![0usize; n];
     let mut cur = 0usize;
-    for _ in 0..total {
-        out.push(data[cur]);
-        for d in (0..n).rev() {
+    // 마지막 출력 축은 일정한 보폭의 단순 루프로 처리 (축이 유지되면 통째로 복사)
+    let (last, step) = (out_shape[n - 1], eff[n - 1]);
+    for _ in 0..total / last {
+        if step == 1 {
+            out.extend_from_slice(&data[cur..cur + last]);
+        } else {
+            out.extend((0..last).map(|j| data[cur + j * step]));
+        }
+        for d in (0..n - 1).rev() {
             idx[d] += 1;
             cur += eff[d];
             if idx[d] < out_shape[d] {
@@ -101,19 +110,21 @@ pub fn transpose2d(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     out
 }
 
-/// 캐시 지역성(Tile: 32x32)을 고려하여 `rows x cols` 행렬을 `out` 버퍼에 고속으로 전치합니다.
+/// 캐시 지역성(Tile: 8행 x 32열)을 고려하여 `rows x cols` 행렬을 `out` 버퍼에 고속으로 전치합니다.
 pub fn transpose2d_into(data: &[f32], rows: usize, cols: usize, out: &mut [f32]) {
-    const TILE: usize = 32;
+    // 쓰기는 연속으로, 읽기는 한 번에 8행만: 행 수가 2의 거듭제곱이면 4KB 간격 접근이 같은
+    // L1 캐시 집합에 몰리므로 동시에 여는 스트림 수를 줄임 (32x32 타일은 1024x128에서 약 20배 느렸음)
+    const ROW_TILE: usize = 8;
+    const COL_TILE: usize = 32;
     let mut r0 = 0;
     while r0 < rows {
-        let r1 = (r0 + TILE).min(rows);
+        let r1 = (r0 + ROW_TILE).min(rows);
         let mut c0 = 0;
         while c0 < cols {
-            let c1 = (c0 + TILE).min(cols);
-            for r in r0..r1 {
-                let row_off = r * cols;
-                for c in c0..c1 {
-                    out[c * rows + r] = data[row_off + c];
+            let c1 = (c0 + COL_TILE).min(cols);
+            for c in c0..c1 {
+                for (i, dst) in out[c * rows + r0..c * rows + r1].iter_mut().enumerate() {
+                    *dst = data[(r0 + i) * cols + c];
                 }
             }
             c0 = c1;

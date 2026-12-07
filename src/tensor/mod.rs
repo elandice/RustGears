@@ -316,11 +316,11 @@ impl Tensor {
     }
 
     /// 전달받은 기울기를 기존 누적 기울기 버퍼에 요소별로 더합니다.
-    pub(crate) fn accumulate_grad(&self, g: &[f32]) {
+    pub(crate) fn accumulate_grad(&self, g: Vec<f32>) {
         let mut slot = self.0.grad.lock().unwrap();
         match slot.as_mut() {
-            Some(acc) => acc.iter_mut().zip(g).for_each(|(a, b)| *a += b),
-            None => *slot = Some(g.to_vec()),
+            Some(acc) => acc.iter_mut().zip(&g).for_each(|(a, b)| *a += b),
+            None => *slot = Some(g),
         }
     }
 

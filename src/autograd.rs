@@ -139,7 +139,7 @@ pub(crate) fn run_backward(root: &Tensor, seed: Vec<f32>) {
                 }
             }
             // 리프(Leaf) 파라미터 노드에 도달하면 최종 기울기 누적
-            None => t.accumulate_grad(&g),
+            None => t.accumulate_grad(g),
         }
     }
 }

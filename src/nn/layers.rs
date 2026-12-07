@@ -45,17 +45,16 @@ impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Tensor {
         let shape = x.shape().to_vec();
         assert_eq!(*shape.last().unwrap(), self.in_features, "Linear: expected last dim {}, got {:?}", self.in_features, shape);
-        let flat = if shape.len() == 2 { x.clone() } else { x.reshape(&[x.numel() / self.in_features, self.in_features]) };
+        // 2차원 이상은 matmul이 앞쪽 차원을 복사 없이 펼쳐 처리 (reshape 왕복 불필요)
+        let flat = if shape.len() >= 2 { x.clone() } else { x.reshape(&[1, self.in_features]) };
         let mut y = flat.matmul(&self.weight);
         if let Some(b) = &self.bias {
             y = y.add(b);
         }
-        if shape.len() == 2 {
+        if shape.len() >= 2 {
             y
         } else {
-            let mut out = shape[..shape.len() - 1].to_vec();
-            out.push(self.out_features);
-            y.reshape(&out)
+            y.reshape(&[self.out_features])
         }
     }
 

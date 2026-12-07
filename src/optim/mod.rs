@@ -37,6 +37,9 @@ pub trait Optimizer {
     }
 }
 
+/// 한 파라미터 텐서 안에서 병렬로 나눠 갱신하는 청크 크기 (이보다 작은 텐서는 한 스레드가 처리).
+const PAR_CHUNK: usize = 32 * 1024;
+
 /// Rayon 멀티스레드 병렬 처리를 통해 각 파라미터를 동시 갱신하는 헬퍼 함수
 fn for_each_param(params: &[Tensor], f: impl Fn(usize, &mut [f32], &[f32]) + Sync) {
     params.par_iter().enumerate().for_each(|(i, p)| {
@@ -94,13 +97,13 @@ impl Optimizer for Sgd {
         let vel = &self.velocity;
         for_each_param(&self.params, |i, w, g| {
             let mut v = vel[i].lock().unwrap();
-            for j in 0..w.len() {
-                let mut gj = g[j] + wd * w[j];
+            for ((w, &g), v) in w.iter_mut().zip(g).zip(v.iter_mut()) {
+                let mut gj = g + wd * *w;
                 if mom != 0.0 {
-                    v[j] = mom * v[j] + gj;
-                    gj = if nest { gj + mom * v[j] } else { v[j] };
+                    *v = mom * *v + gj;
+                    gj = if nest { gj + mom * *v } else { *v };
                 }
-                w[j] -= lr * gj;
+                *w -= lr * gj;
             }
         });
     }
@@ -181,19 +184,26 @@ impl Optimizer for Adam {
         for_each_param(&self.params, |i, w, g| {
             let mut st = state[i].lock().unwrap();
             let (m, v) = &mut *st;
-            for j in 0..w.len() {
-                let mut gj = g[j];
-                if dec {
-                    w[j] -= lr * wd * w[j];
-                } else {
-                    gj += wd * w[j];
-                }
-                m[j] = b1 * m[j] + (1.0 - b1) * gj;
-                v[j] = b2 * v[j] + (1.0 - b2) * gj * gj;
-                let mh = m[j] / bc1;
-                let vh = v[j] / bc2;
-                w[j] -= lr * mh / (vh.sqrt() + eps);
-            }
+            // 인덱스 대신 zip으로 돌려 경계 검사를 없애고(SIMD 벡터화), 큰 텐서는 청크 단위로 병렬 처리합니다.
+            w.par_chunks_mut(PAR_CHUNK)
+                .zip(g.par_chunks(PAR_CHUNK))
+                .zip(m.par_chunks_mut(PAR_CHUNK))
+                .zip(v.par_chunks_mut(PAR_CHUNK))
+                .for_each(|(((w, g), m), v)| {
+                    for (((w, &g), m), v) in w.iter_mut().zip(g).zip(m.iter_mut()).zip(v.iter_mut()) {
+                        let mut gj = g;
+                        if dec {
+                            *w -= lr * wd * *w;
+                        } else {
+                            gj += wd * *w;
+                        }
+                        *m = b1 * *m + (1.0 - b1) * gj;
+                        *v = b2 * *v + (1.0 - b2) * gj * gj;
+                        let mh = *m / bc1;
+                        let vh = *v / bc2;
+                        *w -= lr * mh / (vh.sqrt() + eps);
+                    }
+                });
         });
     }
     fn params(&self) -> &[Tensor] {
@@ -240,9 +250,9 @@ impl Optimizer for RmsProp {
         let sq = &self.sq;
         for_each_param(&self.params, |i, w, g| {
             let mut s = sq[i].lock().unwrap();
-            for j in 0..w.len() {
-                s[j] = a * s[j] + (1.0 - a) * g[j] * g[j];
-                w[j] -= lr * g[j] / (s[j].sqrt() + eps);
+            for ((w, &g), s) in w.iter_mut().zip(g).zip(s.iter_mut()) {
+                *s = a * *s + (1.0 - a) * g * g;
+                *w -= lr * g / (s.sqrt() + eps);
             }
         });
     }
