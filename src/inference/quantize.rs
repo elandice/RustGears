@@ -16,10 +16,8 @@ pub struct QuantTensor {
 impl QuantTensor {
     /// `f32` 버퍼를 대칭 `i8` (`[-127, 127]`) 범위로 양자화합니다.
     pub fn from_f32(values: &[f32], shape: &[usize]) -> Self {
-        let max_abs = values.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let scale = if max_abs < 1e-12 { 1.0 } else { max_abs / 127.0 };
-        let inv = 1.0 / scale;
-        let data = values.iter().map(|&v| (v * inv).round().clamp(-127.0, 127.0) as i8).collect();
+        let mut data = vec![0i8; values.len()];
+        let scale = Self::quantize_into(values, &mut data);
         QuantTensor { data, scale, shape: shape.to_vec() }
     }
 

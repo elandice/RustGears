@@ -1,6 +1,6 @@
 # 추가 기능과 점검 결과
 
-다섯 기능은 모두 `use RustGears::prelude::*;`로 사용할 수 있습니다. 실행 가능한 전체 예제는 [modern_features.rs](../examples/modern_features.rs)입니다.
+다섯 기능은 모두 `use rustgears::prelude::*;`로 사용할 수 있습니다. 실행 가능한 전체 예제는 [modern_features.rs](../examples/modern_features.rs)입니다.
 
 ```sh
 cargo run --example modern_features --no-default-features

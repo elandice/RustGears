@@ -82,20 +82,16 @@ pub fn cpu_matmul_into(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, 
     }
 }
 
-/// 기존 `c` 슬라이스에 행렬 곱셈 결과를 누적(`C += A @ B`)하는 단일 스레드 함수.
-#[inline]
-pub fn cpu_matmul_add_into(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
-    if m > 0 && n > 0 && k > 0 {
-        matmul_kernel(a, b, c, m, k, n);
-    }
-}
-
 /// `B`가 `[n, k]` 형태로 저장되어 있을 때 전치하지 않고 직접 누적하는 단일 스레드 행렬 곱 (`C[m, n] += A[m, k] @ B[n, k]^T`).
 #[inline]
 pub fn cpu_matmul_nt_add_into(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) {
     if m == 0 || n == 0 || k == 0 {
         return;
     }
+    // SIMD 경로는 포인터로 직접 접근하므로 길이를 여기서 강제
+    assert_eq!(a.len(), m * k, "matmul: lhs size mismatch");
+    assert_eq!(b.len(), n * k, "matmul: rhs size mismatch");
+    assert_eq!(c.len(), m * n, "matmul: output size mismatch");
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
@@ -169,6 +165,10 @@ unsafe fn matmul_nt_avx2(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize
 /// 런타임 하드웨어 기능을 확인하여 최적화된 행렬 곱 커널을 호출합니다.
 #[inline]
 fn matmul_kernel(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    // SIMD 경로는 포인터로 직접 접근하므로 길이를 여기서 강제
+    assert_eq!(a.len(), m * k, "matmul: lhs size mismatch");
+    assert_eq!(b.len(), k * n, "matmul: rhs size mismatch");
+    assert_eq!(c.len(), m * n, "matmul: output size mismatch");
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {

@@ -3,6 +3,7 @@
 //! 전역 난수 생성기는 매개변수 가중치 초기화, 드롭아웃 마스크 생성 등에 사용됩니다.
 //! 실험의 재현성을 보장하려면 [`manual_seed`]를 호출하여 난수 시드를 고정할 수 있습니다.
 
+use std::cell::RefCell;
 use std::sync::Mutex;
 
 /// 작고 빠르며 재현 가능한 의사 난수 생성기 (SplitMix64).
@@ -60,11 +61,23 @@ impl Rng {
 /// 전역 난수 생성기를 관리하는 뮤텍스 싱글톤
 static GLOBAL: Mutex<Option<Rng>> = Mutex::new(None);
 
-/// 전역 난수 생성기에 접근하여 주어진 클로저를 실행하는 헬퍼 함수
+thread_local! {
+    /// 스레드 전용 난수 생성기 ([`seed_thread`]로 설정된 경우 전역 생성기 대신 사용)
+    static LOCAL: RefCell<Option<Rng>> = const { RefCell::new(None) };
+}
+
+/// 현재 스레드가 전역 생성기 대신 `seed`로 초기화된 전용 생성기를 쓰도록 합니다.
+/// 병렬 워커들이 스레드 스케줄링 순서와 무관하게 같은 난수열을 받게 하는 데 사용합니다.
+pub(crate) fn seed_thread(seed: u64) {
+    LOCAL.with(|local| *local.borrow_mut() = Some(Rng::new(seed)));
+}
+
+/// 스레드 전용 생성기(있으면) 또는 전역 난수 생성기로 주어진 클로저를 실행하는 헬퍼 함수
 fn with_global<R>(f: impl FnOnce(&mut Rng) -> R) -> R {
-    let mut g = GLOBAL.lock().unwrap();
-    let rng = g.get_or_insert_with(|| Rng::new(0x5EED));
-    f(rng)
+    LOCAL.with(|local| match local.borrow_mut().as_mut() {
+        Some(rng) => f(rng),
+        None => f(GLOBAL.lock().unwrap().get_or_insert_with(|| Rng::new(0x5EED))),
+    })
 }
 
 /// 전역 난수 생성기의 시드를 설정합니다 (`torch.manual_seed`와 동일한 역할).

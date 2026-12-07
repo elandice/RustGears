@@ -87,8 +87,11 @@ pub fn cross_entropy_smooth(logits: &Tensor, targets: &Tensor, eps: f32) -> Tens
 
 /// 로그 확률 텐서 `[N, C]`에 대한 음의 로그 우도(Negative Log-Likelihood: NLL) 손실을 계산합니다.
 pub fn nll_loss(log_probs: &Tensor, targets: &Tensor) -> Tensor {
+    assert_eq!(log_probs.ndim(), 2, "nll_loss expects log-probabilities [N, C], got {:?}", log_probs.shape());
     let (n, c) = (log_probs.shape()[0], log_probs.shape()[1]);
+    assert_eq!(targets.numel(), n, "nll_loss: {} targets for batch of {}", targets.numel(), n);
     let tg: Vec<usize> = targets.data().iter().map(|&v| v as usize).collect();
+    assert!(tg.iter().all(|&t| t < c), "nll_loss: target out of range ({c} classes)");
     let lp = log_probs.data();
     let loss = -tg.iter().enumerate().map(|(i, &t)| lp[i * c + t]).sum::<f32>() / n as f32;
     drop(lp);

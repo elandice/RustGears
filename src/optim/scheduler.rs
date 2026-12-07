@@ -23,6 +23,7 @@ pub struct StepLr {
 impl StepLr {
     /// 기본 학습률, 스텝 주기, 감쇠율을 지정하여 StepLr을 생성합니다.
     pub fn new(base_lr: f32, step_size: usize, gamma: f32) -> Self {
+        assert!(step_size > 0, "StepLr step_size must be > 0");
         StepLr { base: base_lr, step_size, gamma, t: 0, lr: base_lr }
     }
 }
@@ -73,6 +74,7 @@ pub struct CosineAnnealingLr {
 impl CosineAnnealingLr {
     /// 기본 학습률, 최대 스텝 수 `t_max`, 최저 학습률 `eta_min`을 지정하여 생성합니다.
     pub fn new(base_lr: f32, t_max: usize, eta_min: f32) -> Self {
+        assert!(t_max > 0, "CosineAnnealingLr t_max must be > 0");
         CosineAnnealingLr { base: base_lr, eta_min, t_max, t: 0, lr: base_lr }
     }
 }
@@ -90,6 +92,9 @@ impl LrScheduler for CosineAnnealingLr {
 }
 
 /// 초기 `warmup` 스텝 동안 학습률을 0에서 선형으로 끌어올린 후 코사인 감쇠를 적용하는 웜업 코사인 스케줄러 (트랜스포머 표준).
+///
+/// 스케줄러는 `step` 호출 전에는 옵티마이저를 건드리지 않습니다. 첫 업데이트부터 웜업 학습률을 쓰려면
+/// 첫 `optimizer.step()` 전에 `opt.set_lr(sched.current_lr())`를 호출하십시오.
 pub struct WarmupCosineLr {
     base: f32,
     warmup: usize,
@@ -101,6 +106,7 @@ pub struct WarmupCosineLr {
 impl WarmupCosineLr {
     /// 기본 학습률, 웜업 스텝 수, 전체 총 스텝 수를 지정하여 생성합니다.
     pub fn new(base_lr: f32, warmup: usize, total: usize) -> Self {
+        assert!(warmup <= total, "WarmupCosineLr warmup ({warmup}) must not exceed total ({total})");
         WarmupCosineLr { base: base_lr, warmup, total, t: 0, lr: base_lr / warmup.max(1) as f32 }
     }
 }
@@ -121,14 +127,8 @@ impl LrScheduler for WarmupCosineLr {
     }
 }
 
-/// `ReduceLROnPlateau`의 모니터링 지표 목표 방향 열거형
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlateauMode {
-    /// 지표 값이 작아질수록 개선으로 판단 (예: 검증 손실)
-    Min,
-    /// 지표 값이 커질수록 개선으로 판단 (예: 정확도, F1 점수)
-    Max,
-}
+/// `ReduceLROnPlateau`의 모니터링 지표 목표 방향 (`EarlyStoppingMode`와 같은 타입)
+pub type PlateauMode = super::EarlyStoppingMode;
 
 /// 모니터링 중인 평가 지표가 정체(Plateau) 상태에 빠졌을 때 학습률을 감소시키는 스케줄러.
 pub struct ReduceLROnPlateau {

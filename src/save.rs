@@ -163,7 +163,6 @@ fn apply_state_dict(module: &dyn Module, stored: &HashMap<String, Tensor>) -> io
 
 /// CPU, GPU 또는 NPU 배포를 위해 이식 가능한 추론 전용 모델(`.rtim`)로 내보내어 저장합니다.
 pub fn save_inference_model(module: &dyn Module, path: impl AsRef<Path>) -> Result<(), String> {
-    module.eval();
     let layers = module.export()?;
     save_layers(&layers, path).map_err(|e| e.to_string())
 }
@@ -273,6 +272,21 @@ pub fn load_inference_layers(path: impl AsRef<Path>) -> io::Result<Vec<LayerSpec
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown layer tag {other}")));
             }
         };
+        // 파일에서 온 길이는 신뢰하지 않음: 선언된 차원과 실제 가중치 길이가 맞아야 함
+        let valid = match &spec {
+            LayerSpec::Linear { in_features, out_features, weight, bias } => {
+                in_features.checked_mul(*out_features) == Some(weight.len()) && bias.len() == *out_features
+            }
+            LayerSpec::Conv2d { in_channels, out_channels, kernel, stride, weight, bias, .. } => {
+                let numel = [*in_channels, *kernel, *kernel].iter().try_fold(*out_channels, |n, &d| n.checked_mul(d));
+                *stride > 0 && numel == Some(weight.len()) && bias.len() == *out_channels
+            }
+            LayerSpec::ChannelAffine { scale, shift } => scale.len() == shift.len(),
+            _ => true,
+        };
+        if !valid {
+            return Err(invalid_data(format!("layer {} has inconsistent sizes", out.len())));
+        }
         out.push(spec);
     }
     Ok(out)

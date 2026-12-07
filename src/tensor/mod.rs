@@ -38,6 +38,24 @@ pub(crate) struct TensorInner {
 #[derive(Clone)]
 pub struct Tensor(Arc<TensorInner>);
 
+impl Drop for TensorInner {
+    // 기본 Drop은 입력 체인을 따라 재귀하므로 수천 단계 그래프에서 스택이 넘침: 반복문으로 해제
+    fn drop(&mut self) {
+        let mut stack = match self.node.take() {
+            Some(node) => node.inputs,
+            None => return,
+        };
+        while let Some(t) = stack.pop() {
+            // 마지막 참조일 때만 꺼내서 그 입력들을 스택으로 옮김 (꺼낸 inner는 node가 비어 즉시 반환)
+            if let Some(mut inner) = Arc::into_inner(t.0) {
+                if let Some(node) = inner.node.take() {
+                    stack.extend(node.inputs);
+                }
+            }
+        }
+    }
+}
+
 impl Tensor {
     // ------------------------------------------------------------------
     // 생성자 (Construction)

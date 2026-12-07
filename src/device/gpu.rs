@@ -24,6 +24,10 @@ mod wgpu_impl;
 static MATMUL_THRESHOLD: AtomicUsize = AtomicUsize::new(512 * 512 * 256);
 /// 요소별 연산(Element-wise)을 GPU로 오프로드하기 위한 최소 원소 개수 기준값
 static ELEMWISE_THRESHOLD: AtomicUsize = AtomicUsize::new(4 << 20);
+/// wgpu 기본 한도(`max_storage_buffer_binding_size` = 128MB)에 들어가는 버퍼당 최대 f32 원소 수.
+/// 이를 넘는 연산은 바인딩 검증 패닉 대신 CPU 커널로 실행합니다.
+#[cfg(feature = "gpu")]
+const MAX_GPU_BUFFER_ELEMS: usize = (128 << 20) / 4;
 
 /// 연산 작업을 물리 GPU로 오프로드할 임계값을 설정합니다.
 ///
@@ -116,7 +120,8 @@ impl Backend for GpuBackend {
     fn matmul(&self, a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
         #[cfg(feature = "gpu")]
         if let Some(ctx) = &self.ctx {
-            if m * k * n >= MATMUL_THRESHOLD.load(Ordering::Relaxed) && m > 0 && n > 0 && k > 0 {
+            let fits = m * k <= MAX_GPU_BUFFER_ELEMS && k * n <= MAX_GPU_BUFFER_ELEMS && m * n <= MAX_GPU_BUFFER_ELEMS;
+            if fits && m * k * n >= MATMUL_THRESHOLD.load(Ordering::Relaxed) && m > 0 && n > 0 && k > 0 {
                 return ctx.matmul(a, b, m, k, n);
             }
         }
@@ -127,7 +132,7 @@ impl Backend for GpuBackend {
     fn binary(&self, op: BinaryOp, a: &[f32], b: &[f32]) -> Vec<f32> {
         #[cfg(feature = "gpu")]
         if let Some(ctx) = &self.ctx {
-            if !a.is_empty() && a.len() >= ELEMWISE_THRESHOLD.load(Ordering::Relaxed) {
+            if !a.is_empty() && a.len() <= MAX_GPU_BUFFER_ELEMS && a.len() >= ELEMWISE_THRESHOLD.load(Ordering::Relaxed) {
                 return ctx.elementwise(op.code(), a, Some(b));
             }
         }
@@ -137,7 +142,7 @@ impl Backend for GpuBackend {
     fn unary(&self, op: UnaryOp, a: &[f32]) -> Vec<f32> {
         #[cfg(feature = "gpu")]
         if let Some(ctx) = &self.ctx {
-            if !a.is_empty() && a.len() >= ELEMWISE_THRESHOLD.load(Ordering::Relaxed) {
+            if !a.is_empty() && a.len() <= MAX_GPU_BUFFER_ELEMS && a.len() >= ELEMWISE_THRESHOLD.load(Ordering::Relaxed) {
                 return ctx.elementwise(op.code(), a, None);
             }
         }

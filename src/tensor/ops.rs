@@ -46,16 +46,76 @@ fn unary_name(op: UnaryOp) -> &'static str {
     }
 }
 
-/// 불필요한 `Vec<usize>` 인덱스 맵 할당을 방지하는 고속 브로드캐스팅 패턴 열거형
+/// 이항 연산에서 `b`가 `a` 위로 브로드캐스트되는 방식
 enum BroadcastKind {
-    /// 두 텐서의 형상이 완전히 동일한 경우 (`a.shape() == b.shape()`).
-    Same,
-    /// `b`가 `[D]` 또는 `[1, .., 1, D]` 형태이고 `a`의 마지막 차원에 맞춰 브로드캐스팅되는 경우 (`outer = a.len() / D`).
-    LastDimB { outer: usize, d: usize },
-    /// `b`가 `[1, C, 1, 1]` 형태이고 `a`가 `[N, C, H, W]`인 4차원 채널 브로드캐스팅 경우.
-    Channel4dB { n: usize, c: usize, spatial: usize },
+    /// 출력 형상이 `a`와 같고, `a`의 평탄 인덱스 `i`가 `b[(i / inner) % d]`와 짝이 되는 연속 블록 패턴.
+    /// 같은 형상, `[D]` 편향, `[1, C, 1, 1]` 채널, `[T, K]` 마스크, `[.., 1]` keepdim, 원소 1개짜리 텐서가 모두 해당합니다.
+    Block { d: usize, inner: usize },
     /// 사전 계산된 인덱스 맵을 사용하는 일반 NumPy 브로드캐스팅 폴백.
     General(Vec<usize>, Vec<usize>),
+}
+
+/// `b`가 `a` 위로 연속 블록 패턴으로 브로드캐스트되면 `(d, inner)`를 반환합니다 ([`BroadcastKind::Block`] 참조).
+fn block_pattern(a: &[usize], b: &[usize]) -> Option<(usize, usize)> {
+    let off = a.len().checked_sub(b.len())?;
+    let bp = |i: usize| if i < off { 1 } else { b[i - off] };
+    // b에서 크기가 1이 아닌 차원들이 차지하는 구간 [s, e): 그 안에서는 a와 차원이 같아야 함
+    let s = (0..a.len()).find(|&i| bp(i) != 1).unwrap_or(a.len());
+    let e = (0..a.len()).rfind(|&i| bp(i) != 1).map_or(s, |i| i + 1);
+    if !(s..e).all(|i| bp(i) == a[i]) {
+        return None;
+    }
+    let d: usize = a[s..e].iter().product();
+    // 원소 1개짜리 b는 a 전체를 블록 하나로 취급 (원소 단위 행 루프를 피함)
+    let inner = if d == 1 { a.iter().product() } else { a[e..].iter().product() };
+    Some((d, inner))
+}
+
+/// `x`(a 형상)의 각 원소를 블록 패턴으로 짝지어진 `b` 원소와 함께 `f`에 적용합니다.
+fn block_map(x: &[f32], b: &[f32], inner: usize, f: impl Fn(f32, f32) -> f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; x.len()];
+    if x.is_empty() {
+        return out;
+    }
+    if inner == 1 {
+        for (ro, rx) in out.chunks_mut(b.len()).zip(x.chunks(b.len())) {
+            for ((o, &xv), &bv) in ro.iter_mut().zip(rx).zip(b) {
+                *o = f(xv, bv);
+            }
+        }
+    } else {
+        for (j, (ro, rx)) in out.chunks_mut(inner).zip(x.chunks(inner)).enumerate() {
+            let bv = b[j % b.len()];
+            for (o, &xv) in ro.iter_mut().zip(rx) {
+                *o = f(xv, bv);
+            }
+        }
+    }
+    out
+}
+
+/// 블록 패턴의 역방향: `g`(a 형상)를 `b`의 각 원소 위치로 합산합니다. `a`가 주어지면 `g * a`를 합산합니다.
+fn block_reduce(g: &[f32], a: Option<&[f32]>, d: usize, inner: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; d];
+    if g.is_empty() {
+        return out;
+    }
+    if inner == 1 {
+        for (r, rg) in g.chunks(d).enumerate() {
+            match a {
+                Some(a) => out.iter_mut().zip(rg).zip(&a[r * d..(r + 1) * d]).for_each(|((o, &gv), &av)| *o += gv * av),
+                None => out.iter_mut().zip(rg).for_each(|(o, &gv)| *o += gv),
+            }
+        }
+    } else {
+        for (j, rg) in g.chunks(inner).enumerate() {
+            out[j % d] += match a {
+                Some(a) => rg.iter().zip(&a[j * inner..(j + 1) * inner]).map(|(&gv, &av)| gv * av).sum::<f32>(),
+                None => rg.iter().sum::<f32>(),
+            };
+        }
+    }
+    out
 }
 
 impl Tensor {
@@ -69,55 +129,15 @@ impl Tensor {
         let a_shape = self.shape().to_vec();
         let b_shape = other.shape().to_vec();
         let out_shape = shape::broadcast_shape(&a_shape, &b_shape).unwrap_or_else(|e| panic!("{op:?}: {e}"));
-        let backend = self.backend();
         let (an, bn) = (self.numel(), other.numel());
 
         let (data, bkind) = if a_shape == b_shape {
-            (with_pair(self, other, |a, b| backend.binary(op, a, b)), BroadcastKind::Same)
-        } else if out_shape == a_shape
-            && bn > 0
-            && an % bn == 0
-            && b_shape.last() == a_shape.last()
-            && b_shape[..b_shape.len() - 1].iter().all(|&s| s == 1)
-        {
-            let d = bn;
-            let outer = an / d;
-            let out = with_pair(self, other, |a, b| {
-                let mut out = vec![0.0f32; an];
-                for o in 0..outer {
-                    let ra = &a[o * d..(o + 1) * d];
-                    let ro = &mut out[o * d..(o + 1) * d];
-                    for (dst, (&av, &bv)) in ro.iter_mut().zip(ra.iter().zip(b.iter())) {
-                        *dst = op.apply(av, bv);
-                    }
-                }
-                out
-            });
-            (out, BroadcastKind::LastDimB { outer, d })
-        } else if a_shape.len() == 4
-            && b_shape.len() == 4
-            && b_shape[0] == 1
-            && b_shape[1] == a_shape[1]
-            && b_shape[2] == 1
-            && b_shape[3] == 1
-        {
-            let (n, c, spatial) = (a_shape[0], a_shape[1], a_shape[2] * a_shape[3]);
-            let out = with_pair(self, other, |a, b| {
-                let mut out = vec![0.0f32; an];
-                for bi in 0..n {
-                    for ch in 0..c {
-                        let bv = b[ch];
-                        let base = (bi * c + ch) * spatial;
-                        let ra = &a[base..base + spatial];
-                        let ro = &mut out[base..base + spatial];
-                        for (dst, &av) in ro.iter_mut().zip(ra.iter()) {
-                            *dst = op.apply(av, bv);
-                        }
-                    }
-                }
-                out
-            });
-            (out, BroadcastKind::Channel4dB { n, c, spatial })
+            // 같은 형상은 디바이스 백엔드(병렬 CPU / GPU 오프로드)로 보냄
+            let backend = self.backend();
+            (with_pair(self, other, |a, b| backend.binary(op, a, b)), BroadcastKind::Block { d: an, inner: 1 })
+        } else if let Some((d, inner)) = block_pattern(&a_shape, &b_shape) {
+            let out = with_pair(self, other, |a, b| block_map(a, b, inner, |x, y| op.apply(x, y)));
+            (out, BroadcastKind::Block { d, inner })
         } else {
             let ma = shape::broadcast_index_map(&a_shape, &out_shape);
             let mb = shape::broadcast_index_map(&b_shape, &out_shape);
@@ -139,190 +159,24 @@ impl Tensor {
             vec![self.clone(), other.clone()],
             name,
             Box::new(move |g| match &bkind {
-                BroadcastKind::Same => {
+                &BroadcastKind::Block { d, inner } => {
                     let ga = a.requires_grad().then(|| match op {
                         BinaryOp::Add | BinaryOp::Sub => g.to_vec(),
-                        BinaryOp::Mul => {
-                            let bd = b.data();
-                            g.iter().zip(bd.iter()).map(|(&gv, &bv)| gv * bv).collect()
-                        }
-                        BinaryOp::Div => {
-                            let bd = b.data();
-                            g.iter().zip(bd.iter()).map(|(&gv, &bv)| gv / bv).collect()
-                        }
-                    });
-                    let gb = b.requires_grad().then(|| match op {
-                        BinaryOp::Add => g.to_vec(),
-                        BinaryOp::Sub => g.iter().map(|&v| -v).collect(),
-                        BinaryOp::Mul => {
-                            let ad = a.data();
-                            g.iter().zip(ad.iter()).map(|(&gv, &av)| gv * av).collect()
-                        }
-                        BinaryOp::Div => {
-                            let ad = a.data();
-                            let bd = b.data();
-                            g.iter()
-                                .zip(ad.iter().zip(bd.iter()))
-                                .map(|(&gv, (&av, &bv))| -gv * av / (bv * bv))
-                                .collect()
-                        }
-                    });
-                    vec![ga, gb]
-                }
-                &BroadcastKind::LastDimB { outer, d } => {
-                    let ga = a.requires_grad().then(|| match op {
-                        BinaryOp::Add | BinaryOp::Sub => g.to_vec(),
-                        BinaryOp::Mul => {
-                            let bd = b.data();
-                            let mut out = vec![0.0f32; g.len()];
-                            for o in 0..outer {
-                                let rg = &g[o * d..(o + 1) * d];
-                                let ro = &mut out[o * d..(o + 1) * d];
-                                for j in 0..d {
-                                    ro[j] = rg[j] * bd[j];
-                                }
-                            }
-                            out
-                        }
-                        BinaryOp::Div => {
-                            let bd = b.data();
-                            let mut out = vec![0.0f32; g.len()];
-                            for o in 0..outer {
-                                let rg = &g[o * d..(o + 1) * d];
-                                let ro = &mut out[o * d..(o + 1) * d];
-                                for j in 0..d {
-                                    ro[j] = rg[j] / bd[j];
-                                }
-                            }
-                            out
-                        }
+                        BinaryOp::Mul => block_map(g, &b.data(), inner, |gv, bv| gv * bv),
+                        BinaryOp::Div => block_map(g, &b.data(), inner, |gv, bv| gv / bv),
                     });
                     let gb = b.requires_grad().then(|| {
-                        let mut out = vec![0.0f32; d];
+                        // d(a op b)/db: Add = Σg, Sub = -Σg, Mul = Σ(g·a), Div = -Σ(g·a) / b²
+                        let mut sum = match op {
+                            BinaryOp::Add | BinaryOp::Sub => block_reduce(g, None, d, inner),
+                            BinaryOp::Mul | BinaryOp::Div => block_reduce(g, Some(&a.data()), d, inner),
+                        };
                         match op {
-                            BinaryOp::Add => {
-                                for o in 0..outer {
-                                    let rg = &g[o * d..(o + 1) * d];
-                                    for (dst, &gv) in out.iter_mut().zip(rg.iter()) {
-                                        *dst += gv;
-                                    }
-                                }
-                            }
-                            BinaryOp::Sub => {
-                                for o in 0..outer {
-                                    let rg = &g[o * d..(o + 1) * d];
-                                    for (dst, &gv) in out.iter_mut().zip(rg.iter()) {
-                                        *dst -= gv;
-                                    }
-                                }
-                            }
-                            BinaryOp::Mul => {
-                                let ad = a.data();
-                                for o in 0..outer {
-                                    let rg = &g[o * d..(o + 1) * d];
-                                    let ra = &ad[o * d..(o + 1) * d];
-                                    for j in 0..d {
-                                        out[j] += rg[j] * ra[j];
-                                    }
-                                }
-                            }
-                            BinaryOp::Div => {
-                                let ad = a.data();
-                                let bd = b.data();
-                                for o in 0..outer {
-                                    let rg = &g[o * d..(o + 1) * d];
-                                    let ra = &ad[o * d..(o + 1) * d];
-                                    for j in 0..d {
-                                        out[j] -= rg[j] * ra[j] / (bd[j] * bd[j]);
-                                    }
-                                }
-                            }
+                            BinaryOp::Add | BinaryOp::Mul => {}
+                            BinaryOp::Sub => sum.iter_mut().for_each(|v| *v = -*v),
+                            BinaryOp::Div => sum.iter_mut().zip(b.data().iter()).for_each(|(v, &bv)| *v = -*v / (bv * bv)),
                         }
-                        out
-                    });
-                    vec![ga, gb]
-                }
-                &BroadcastKind::Channel4dB { n, c, spatial } => {
-                    let ga = a.requires_grad().then(|| match op {
-                        BinaryOp::Add | BinaryOp::Sub => g.to_vec(),
-                        BinaryOp::Mul => {
-                            let bd = b.data();
-                            let mut out = vec![0.0f32; g.len()];
-                            for bi in 0..n {
-                                for ch in 0..c {
-                                    let bv = bd[ch];
-                                    let base = (bi * c + ch) * spatial;
-                                    for (dst, &gv) in out[base..base + spatial].iter_mut().zip(&g[base..base + spatial]) {
-                                        *dst = gv * bv;
-                                    }
-                                }
-                            }
-                            out
-                        }
-                        BinaryOp::Div => {
-                            let bd = b.data();
-                            let mut out = vec![0.0f32; g.len()];
-                            for bi in 0..n {
-                                for ch in 0..c {
-                                    let bv = bd[ch];
-                                    let base = (bi * c + ch) * spatial;
-                                    for (dst, &gv) in out[base..base + spatial].iter_mut().zip(&g[base..base + spatial]) {
-                                        *dst = gv / bv;
-                                    }
-                                }
-                            }
-                            out
-                        }
-                    });
-                    let gb = b.requires_grad().then(|| {
-                        let mut out = vec![0.0f32; c];
-                        match op {
-                            BinaryOp::Add => {
-                                for bi in 0..n {
-                                    for ch in 0..c {
-                                        let base = (bi * c + ch) * spatial;
-                                        out[ch] += g[base..base + spatial].iter().sum::<f32>();
-                                    }
-                                }
-                            }
-                            BinaryOp::Sub => {
-                                for bi in 0..n {
-                                    for ch in 0..c {
-                                        let base = (bi * c + ch) * spatial;
-                                        out[ch] -= g[base..base + spatial].iter().sum::<f32>();
-                                    }
-                                }
-                            }
-                            BinaryOp::Mul => {
-                                let ad = a.data();
-                                for bi in 0..n {
-                                    for ch in 0..c {
-                                        let base = (bi * c + ch) * spatial;
-                                        out[ch] += g[base..base + spatial]
-                                            .iter()
-                                            .zip(&ad[base..base + spatial])
-                                            .map(|(&gv, &av)| gv * av)
-                                            .sum::<f32>();
-                                    }
-                                }
-                            }
-                            BinaryOp::Div => {
-                                let ad = a.data();
-                                let bd = b.data();
-                                for bi in 0..n {
-                                    for ch in 0..c {
-                                        let base = (bi * c + ch) * spatial;
-                                        let denom = bd[ch] * bd[ch];
-                                        out[ch] -= g[base..base + spatial]
-                                            .iter()
-                                            .zip(&ad[base..base + spatial])
-                                            .map(|(&gv, &av)| gv * av / denom)
-                                            .sum::<f32>();
-                                    }
-                                }
-                            }
-                        }
-                        out
+                        sum
                     });
                     vec![ga, gb]
                 }
@@ -442,7 +296,6 @@ impl Tensor {
     // ------------------------------------------------------------------
 
     /// 단항 연산자를 백엔드 커널로 실행하고 미분 노드를 등록합니다.
-
     fn unary(&self, op: UnaryOp) -> Tensor {
         let y = self.backend().unary(op, &self.data());
         let needs_grad = autograd::is_grad_enabled() && self.requires_grad();
@@ -796,8 +649,21 @@ impl Tensor {
     pub fn log_softmax(&self, dim: isize) -> Tensor {
         let d = self.dim_index(dim);
         let (outer, size, inner) = shape::split_at_dim(self.shape(), d);
-        let sm = softmax_raw(&self.data(), outer, size, inner);
-        let y: Vec<f32> = sm.iter().map(|v| v.max(1e-30).ln()).collect();
+        // softmax를 거치지 않고 `x - logsumexp(x)`로 직접 계산: 확률이 0으로 언더플로해도 값이 잘리지 않음
+        let x = self.data();
+        let mut y = vec![0.0; x.len()];
+        for o in 0..outer {
+            for i in 0..inner {
+                let idx = |j: usize| (o * size + j) * inner + i;
+                let mx = (0..size).map(|j| x[idx(j)]).fold(f32::NEG_INFINITY, f32::max);
+                let lse = mx + (0..size).map(|j| (x[idx(j)] - mx).exp()).sum::<f32>().ln();
+                for j in 0..size {
+                    y[idx(j)] = x[idx(j)] - lse;
+                }
+            }
+        }
+        drop(x);
+        let yc = y.clone();
         Tensor::from_op(
             y,
             self.shape().to_vec(),
@@ -811,7 +677,7 @@ impl Tensor {
                         let idx = |j: usize| (o * size + j) * inner + i;
                         let gs: f32 = (0..size).map(|j| g[idx(j)]).sum();
                         for j in 0..size {
-                            gx[idx(j)] = g[idx(j)] - sm[idx(j)] * gs;
+                            gx[idx(j)] = g[idx(j)] - yc[idx(j)].exp() * gs;
                         }
                     }
                 }

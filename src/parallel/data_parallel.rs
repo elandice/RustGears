@@ -4,6 +4,7 @@ use super::allreduce::{ring_all_reduce, AllReduceStats};
 use crate::device::Device;
 use crate::nn::Module;
 use crate::optim::Optimizer;
+use crate::rng;
 use crate::tensor::Tensor;
 use std::time::{Duration, Instant};
 
@@ -153,18 +154,23 @@ impl<M: Module> DataParallel<M> {
             (0..k).map(|r| (r * base + r.min(extra), base + usize::from(r < extra))).collect();
 
         let compute = &compute;
+        // 레플리카별 시드를 호출 스레드에서 미리 뽑는다: 드롭아웃 등의 난수가 스레드 실행 순서에 좌우되지 않게 함
+        let seeds: Vec<u64> = (0..k).map(|_| rng::next_u64()).collect();
         let replicas: Vec<ReplicaStats> = std::thread::scope(|s| {
             let handles: Vec<_> = self
                 .replicas
                 .iter()
                 .zip(&self.devices)
-                .zip(&shards)
-                .map(|((rep, &dev), &(start, len))| {
+                .zip(shards.iter().zip(seeds))
+                .map(|((rep, &dev), (&(start, len), seed))| {
                     if len == 0 {
                         rep.zero_grad();
                         None
                     } else {
-                        Some(s.spawn(move || compute(rep, dev, start, len)))
+                        Some(s.spawn(move || {
+                            rng::seed_thread(seed);
+                            compute(rep, dev, start, len)
+                        }))
                     }
                 })
                 .collect();

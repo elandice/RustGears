@@ -26,7 +26,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph UserAPI["User API (RustGears::prelude::*)"]
+    subgraph UserAPI["User API (rustgears::prelude::*)"]
         T["Tensor & Autograd"]
         NN["nn::Module / Sequential\n(Linear, Conv2d, BN, Transformer)"]
         OPT["optim::Optimizer & LrScheduler\n(SGD, Adam, AdamW, RMSprop)"]
@@ -94,7 +94,7 @@ cargo run --example modern_features --no-default-features
 ### 2. 기본 학습 + NPU 추론 코드
 
 ```rust
-use RustGears::prelude::*;
+use rustgears::prelude::*;
 
 fn main() -> Result<(), String> {
     manual_seed(42);

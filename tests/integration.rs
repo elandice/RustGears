@@ -164,6 +164,37 @@ fn npu_fusion_and_quantised_inference_match_fp32() {
 }
 
 #[test]
+fn npu_applies_unfused_batchnorm_along_the_channel_axis() {
+    manual_seed(11);
+    let bn = BatchNorm2d::new(4);
+    bn.gamma.copy_from_slice(&[0.5, 1.0, 1.5, 2.0]);
+    bn.beta.copy_from_slice(&[0.5, -0.5, 1.0, -1.0]);
+    // 활성화 뒤의 BN은 Conv에 폴딩되지 않는다. 출력 너비(5)를 채널 수(4)와 다르게 잡는다.
+    let model = Sequential::new().add(Conv2d::new(1, 4, 3)).add(Relu).add(bn);
+    let x = Tensor::randn(&[2, 1, 7, 7]);
+    let cpu = InferenceSession::from_module(&model, ExecutionProvider::Cpu).unwrap().run(&x);
+    let fp16 = InferenceSession::from_module(&model, ExecutionProvider::npu_fp16()).unwrap().run(&x);
+    let int8 = InferenceSession::from_module(&model, ExecutionProvider::npu_int8()).unwrap().run(&x);
+    assert_eq!(cpu.shape(), &[2, 4, 5, 5]);
+    assert_eq!(fp16.shape(), cpu.shape());
+    assert_close(&cpu.to_vec(), &fp16.to_vec(), 5e-2);
+    assert_close(&cpu.to_vec(), &int8.to_vec(), 0.3);
+}
+
+#[test]
+fn exporting_a_model_keeps_its_training_mode() {
+    let model = Sequential::new().add(Linear::new(64, 64)).add(Dropout::new(0.5));
+    model.train();
+    InferenceSession::from_module(&model, ExecutionProvider::Cpu).unwrap();
+    let path = std::env::temp_dir().join(format!("rustgears_mode_{}.rtim", std::process::id()));
+    save_inference_model(&model, &path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // 여전히 학습 모드라면 Dropout이 출력의 약 절반을 0으로 만든다
+    let zeros = model.forward(&Tensor::ones(&[4, 64])).to_vec().iter().filter(|v| **v == 0.0).count();
+    assert!(zeros > 64, "dropout was disabled by export ({zeros} zeros of 256)");
+}
+
+#[test]
 fn transformer_and_checkpoint_roundtrip() {
     manual_seed(11);
     let emb = Embedding::new(16, 8);

@@ -2,6 +2,7 @@
 name = "rustgears"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 description = "A PyTorch/TensorFlow-style machine learning library written in Rust (autograd, nn, optim, GPU via wgpu, data-parallel, NPU inference)"
 license = "MIT"
 readme = "README.md"

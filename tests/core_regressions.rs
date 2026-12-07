@@ -91,6 +91,26 @@ fn empty_batchnorm_training_does_not_corrupt_running_statistics() {
 }
 
 #[test]
+fn long_graph_chains_drop_without_overflowing_the_stack() {
+    let leaf = Tensor::ones(&[1]).requires_grad_(true);
+    let mut x = leaf.clone();
+    for _ in 0..100_000 {
+        x = x.add_scalar(1.0);
+    }
+    x.sum().backward();
+    drop(x);
+    assert_eq!(leaf.grad_vec().unwrap(), vec![1.0]);
+}
+
+#[test]
+fn matmul_kernels_reject_mismatched_slice_lengths() {
+    use rustgears::device::cpu::{cpu_matmul_into, cpu_matmul_nt_add_into, cpu_matmul_serial};
+    rejects(|| cpu_matmul_into(&[1.0], &[1.0], &mut [0.0], 8, 8, 8));
+    rejects(|| drop(cpu_matmul_serial(&[1.0], &[1.0], 8, 8, 8)));
+    rejects(|| cpu_matmul_nt_add_into(&[1.0], &[1.0], &mut [0.0], 8, 8, 8));
+}
+
+#[test]
 fn no_grad_nested_guards_restore_state_after_panic() {
     assert!(is_grad_enabled());
     no_grad(|| {

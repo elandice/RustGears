@@ -40,10 +40,10 @@ pub trait Optimizer {
 /// Rayon 멀티스레드 병렬 처리를 통해 각 파라미터를 동시 갱신하는 헬퍼 함수
 fn for_each_param(params: &[Tensor], f: impl Fn(usize, &mut [f32], &[f32]) + Sync) {
     params.par_iter().enumerate().for_each(|(i, p)| {
-        if let Some(g) = p.grad_vec() {
+        p.with_grad_mut(|g| {
             let mut d = p.data_mut();
-            f(i, &mut d, &g);
-        }
+            f(i, &mut d, g);
+        });
     });
 }
 
@@ -264,12 +264,11 @@ impl Optimizer for RmsProp {
 /// 모든 파라미터의 전역 L2 그래디언트 노름(Norm)을 `max_norm` 이하로 클리핑(제한)합니다.
 /// 클리핑 수행 전의 원래 노름 값을 반환합니다.
 pub fn clip_grad_norm(params: &[Tensor], max_norm: f32) -> f32 {
-    let total: f32 = params
-        .iter()
-        .filter_map(|p| p.grad_vec())
-        .map(|g| g.iter().map(|v| v * v).sum::<f32>())
-        .sum::<f32>()
-        .sqrt();
+    let mut sum_sq = 0.0f32;
+    for p in params {
+        p.with_grad_mut(|g| sum_sq += g.iter().map(|v| v * v).sum::<f32>());
+    }
+    let total = sum_sq.sqrt();
     if total > max_norm {
         let s = max_norm / (total + 1e-6);
         for p in params {

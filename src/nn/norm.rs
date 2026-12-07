@@ -93,18 +93,18 @@ impl Module for BatchNorm {
 
             // 연속된 공간 슬라이스에 대해 채널별 평균 및 편향 분산 직접 계산
             for bi in 0..n {
-                for ch in 0..c {
+                for (ch, m) in mean.iter_mut().enumerate() {
                     let base = (bi * c + ch) * s;
                     let slice = &xd[base..base + s];
                     let mut sum = 0.0f32;
                     for &v in slice {
                         sum += v;
                     }
-                    mean[ch] += sum;
+                    *m += sum;
                 }
             }
-            for ch in 0..c {
-                mean[ch] *= inv_m;
+            for m in &mut mean {
+                *m *= inv_m;
             }
 
             for bi in 0..n {
@@ -272,8 +272,7 @@ impl Module for BatchNorm {
                     let dx = xt.requires_grad().then(|| {
                         let mut dx = vec![0.0f32; total];
                         for bi in 0..n {
-                            for ch in 0..c {
-                                let sc = scale[ch];
+                            for (ch, &sc) in scale.iter().enumerate() {
                                 let base = (bi * c + ch) * s;
                                 for (dst, &g) in dx[base..base + s].iter_mut().zip(&dy[base..base + s]) {
                                     *dst = g * sc;
@@ -302,9 +301,9 @@ impl Module for BatchNorm {
                     let dbeta = bt.requires_grad().then(|| {
                         let mut db = vec![0.0f32; c];
                         for bi in 0..n {
-                            for ch in 0..c {
+                            for (ch, d) in db.iter_mut().enumerate() {
                                 let base = (bi * c + ch) * s;
-                                db[ch] += dy[base..base + s].iter().sum::<f32>();
+                                *d += dy[base..base + s].iter().sum::<f32>();
                             }
                         }
                         db

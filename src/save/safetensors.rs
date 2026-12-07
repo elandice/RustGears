@@ -1,10 +1,11 @@
 //! Hugging Face Safetensors 가중치 직렬화 및 상호 운용 (네이티브 텐서는 `f32` 저장).
 
-use super::{apply_state_dict, invalid_data};
+use super::{apply_state_dict, invalid_data, write_atomic};
 use crate::{nn::Module, tensor::Tensor};
-use ::safetensors::tensor::{serialize_to_file, Dtype, SafeTensorError, SafeTensors, TensorView};
+use ::safetensors::tensor::{serialize, Dtype, SafeTensors, TensorView};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::{io, path::Path};
+use std::io::{self, Write};
+use std::path::Path;
 
 /// 매개변수와 버퍼를 상호 호환 가능한 `F32` Safetensors 파일로 저장합니다.
 ///
@@ -25,10 +26,9 @@ pub fn save_safetensors(module: &dyn Module, path: impl AsRef<Path>) -> io::Resu
             TensorView::new(Dtype::F32, shape.clone(), data).map(|view| (name.as_str(), view)).map_err(invalid_data)
         })
         .collect::<io::Result<Vec<_>>>()?;
-    serialize_to_file(views, None, path.as_ref()).map_err(|error| match error {
-        SafeTensorError::IoError(error) => error,
-        error => invalid_data(error),
-    })
+    // shortcut: 직렬화본을 메모리에 한 번 더 만든다(모델 크기만큼 추가 사용), 수 GB 모델에서 문제가 되면 임시 파일에 직접 스트리밍
+    let bytes = serialize(views, None).map_err(invalid_data)?;
+    write_atomic(path, |writer| writer.write_all(&bytes))
 }
 
 /// Safetensors 파일에서 `F32`, `F16`, `BF16` 형식의 가중치를 읽어 CPU `f32` 텐서 맵으로 반환합니다.
@@ -224,6 +224,22 @@ mod tests {
         let file = path("rtsc");
         std::fs::write(&file, bytes).unwrap();
         assert_eq!(load_state_dict(&Linear::no_bias(2, 3), &file).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn rtim_rejects_weight_length_mismatch() {
+        let mut bytes = b"RTIM".to_vec();
+        // 레이어 1개: Conv2d(in 1, out 8, k 3, stride 1, pad 0) — 가중치 72개가 필요하지만 1개만 저장
+        for n in [1u32, 2, 1, 8, 3, 1, 0, 1] {
+            bytes.extend_from_slice(&n.to_le_bytes());
+        }
+        bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 32]);
+        let file = path("rtim");
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(crate::save::load_inference_layers(&file).unwrap_err().kind(), io::ErrorKind::InvalidData);
         std::fs::remove_file(file).unwrap();
     }
 

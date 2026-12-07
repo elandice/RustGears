@@ -1,30 +1,8 @@
 use rustgears::nn::layers::{AdaptiveAvgPool2d, ConvTranspose2d};
 use rustgears::prelude::*;
 
-fn close(a: &[f32], b: &[f32], tolerance: f32) {
-    assert_eq!(a.len(), b.len());
-    for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
-        assert!((a - b).abs() <= tolerance, "index {i}: {a} != {b}");
-    }
-}
-
-fn check_gradient(tensor: &Tensor, forward: impl Fn() -> Tensor) {
-    let gradient = tensor.grad_vec().unwrap();
-    let original = tensor.to_vec();
-    let mut values = original.clone();
-    let epsilon = 1e-3;
-    for i in 0..values.len() {
-        values[i] = original[i] + epsilon;
-        tensor.copy_from_slice(&values);
-        let plus = no_grad(|| forward().item());
-        values[i] = original[i] - epsilon;
-        tensor.copy_from_slice(&values);
-        let minus = no_grad(|| forward().item());
-        values[i] = original[i];
-        close(&[gradient[i]], &[(plus - minus) / (2.0 * epsilon)], 2e-3);
-    }
-    tensor.copy_from_slice(&original);
-}
+mod common;
+use common::{check_gradient, close};
 
 #[test]
 fn adaptive_pool_handles_non_divisible_sizes_upsampling_and_gradients() {
@@ -124,4 +102,22 @@ fn adaptive_pool_rejects_empty_output() {
 #[should_panic(expected = "kernel and stride must be positive")]
 fn pooling_rejects_zero_stride() {
     Tensor::ones(&[1, 1, 2, 2]).max_pool2d(1, 0);
+}
+
+#[test]
+fn convolution_gradients_match_finite_differences_on_every_backward_path() {
+    // (배치, stride, padding, 입력 기울기 여부): 직렬(n=1), 병렬 입력+가중치(n=3), 병렬 가중치 전용
+    for (n, stride, padding, input_grad) in [(1, 1, 0, true), (3, 2, 1, true), (3, 1, 1, false)] {
+        let x = Tensor::from_vec((0..n * 2 * 5 * 5).map(|i| (i as f32 * 0.37).sin()).collect(), &[n, 2, 5, 5])
+            .requires_grad_(input_grad);
+        let w = Tensor::from_vec((0..3 * 2 * 3 * 3).map(|i| (i as f32 * 0.53).cos() * 0.5).collect(), &[3, 2, 3, 3])
+            .requires_grad_(true);
+        // 평균으로 손실 크기를 1 근처에 둔다: 합을 쓰면 f32 반올림 잡음이 차분 허용 오차를 넘는다
+        let forward = || x.conv2d(&w, stride, padding).square().mean();
+        forward().backward();
+        check_gradient(&w, forward);
+        if input_grad {
+            check_gradient(&x, forward);
+        }
+    }
 }

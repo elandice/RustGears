@@ -145,7 +145,7 @@ enum CompiledProgram {
 /// 학습된 모델을 컴파일하여 최적화된 상태로 추론을 수행하는 세션.
 pub struct InferenceSession {
     provider: ExecutionProvider,
-    raw_layers: Vec<LayerSpec>,
+    raw_layer_count: usize,
     program: CompiledProgram,
     last_profile: Mutex<Option<NpuProfile>>,
 }
@@ -153,7 +153,6 @@ pub struct InferenceSession {
 impl InferenceSession {
     /// `model`의 가중치를 추출하고 지정된 `provider`에 맞게 컴파일합니다.
     pub fn from_module(model: &dyn Module, provider: ExecutionProvider) -> Result<Self, String> {
-        model.eval();
         let layers = model.export()?;
         Ok(Self::from_layers(layers, provider))
     }
@@ -173,7 +172,7 @@ impl InferenceSession {
         };
         InferenceSession {
             provider,
-            raw_layers,
+            raw_layer_count: raw_layers.len(),
             program,
             last_profile: Mutex::new(None),
         }
@@ -182,11 +181,6 @@ impl InferenceSession {
     /// 설정된 실행 공급자를 반환합니다.
     pub fn provider(&self) -> ExecutionProvider {
         self.provider
-    }
-
-    /// 컴파일 전 원본 레이어 목록을 반환합니다.
-    pub fn raw_layers(&self) -> &[LayerSpec] {
-        &self.raw_layers
     }
 
     /// 가장 최근 NPU [`run`](Self::run) 호출 시 기록된 프로파일 정보를 반환합니다.
@@ -202,9 +196,9 @@ impl InferenceSession {
                 self.provider,
                 device,
                 layers.len(),
-                self.raw_layers.len()
+                self.raw_layer_count
             ),
-            CompiledProgram::Npu(prog) => prog.summary(self.raw_layers.len()),
+            CompiledProgram::Npu(prog) => prog.summary(self.raw_layer_count),
         }
     }
 
@@ -292,18 +286,7 @@ fn run_standard(input: &Tensor, device: Device, layers: &[LayerSpec]) -> Tensor 
                 shape = vec![n, *out_channels, oh, ow];
                 data = y;
             }
-            LayerSpec::ChannelAffine { scale, shift } => {
-                let c = scale.len();
-                let inner: usize = shape[2..].iter().product();
-                for n in 0..shape[0] {
-                    for ch in 0..c {
-                        let base = (n * c + ch) * inner;
-                        for v in &mut data[base..base + inner] {
-                            *v = *v * scale[ch] + shift[ch];
-                        }
-                    }
-                }
-            }
+            LayerSpec::ChannelAffine { scale, shift } => channel_affine(&mut data, &shape, scale, shift),
             LayerSpec::MaxPool2d { kernel, stride } => {
                 let (n, c, h, w) = (shape[0], shape[1], shape[2], shape[3]);
                 let oh = kernels::out_size(h, *kernel, *stride, 0);
@@ -328,4 +311,19 @@ fn run_standard(input: &Tensor, device: Device, layers: &[LayerSpec]) -> Tensor 
         }
     }
     Tensor::from_vec(data, &shape).on(device)
+}
+
+/// `[N, C, ...]` 데이터의 채널 축(dim 1)에 `y = scale_c * x + shift_c`를 in-place로 적용합니다.
+pub(crate) fn channel_affine(data: &mut [f32], shape: &[usize], scale: &[f32], shift: &[f32]) {
+    let c = scale.len();
+    assert_eq!(shape.get(1), Some(&c), "ChannelAffine: expected {c} channels at dim 1, got shape {shape:?}");
+    let inner: usize = shape[2..].iter().product();
+    for n in 0..shape[0] {
+        for ch in 0..c {
+            let base = (n * c + ch) * inner;
+            for v in &mut data[base..base + inner] {
+                *v = *v * scale[ch] + shift[ch];
+            }
+        }
+    }
 }
