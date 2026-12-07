@@ -273,16 +273,8 @@ fn run_standard(input: &Tensor, device: Device, layers: &[LayerSpec]) -> Tensor 
             LayerSpec::Conv2d { in_channels, out_channels, kernel, stride, padding, weight, bias } => {
                 let (n, c, h, w) = (shape[0], shape[1], shape[2], shape[3]);
                 debug_assert_eq!(c, *in_channels);
-                let (mut y, oh, ow) = kernels::conv2d_forward(&data, weight, n, c, h, w, *out_channels, *kernel, *stride, *padding, &mm);
-                let spatial = oh * ow;
-                for b in 0..n {
-                    for (o, &bv) in bias.iter().enumerate().take(*out_channels) {
-                        let base = (b * *out_channels + o) * spatial;
-                        for v in &mut y[base..base + spatial] {
-                            *v += bv;
-                        }
-                    }
-                }
+                let (y, oh, ow) =
+                    kernels::conv2d_forward_bias(&data, weight, Some(bias), n, c, h, w, *out_channels, *kernel, *stride, *padding, &mm);
                 shape = vec![n, *out_channels, oh, ow];
                 data = y;
             }

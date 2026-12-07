@@ -18,7 +18,7 @@ pub enum BinaryOp {
 
 impl BinaryOp {
     /// 두 스칼라 값에 연산자를 적용합니다.
-    #[inline]
+    #[inline(always)]
     pub fn apply(self, a: f32, b: f32) -> f32 {
         match self {
             BinaryOp::Add => a + b,
@@ -57,27 +57,68 @@ pub enum UnaryOp {
     Abs,
 }
 
+/// 분기 없는 `tanh(x)` (루프 안에서 SIMD로 벡터화됨). 상대 오차 5e-7 이하이고 홀함수 성질
+/// (`tanh(-x) = -tanh(x)`)과 `±inf`, NaN 처리는 표준 `tanh`와 같습니다.
+///
+/// `|x| < 0.625`에서는 다항식(Cephes `tanhf` 계수)을, 그 밖에서는 `1 - 2 / (e^{2|x|} + 1)`을 씁니다.
+/// 지수 식만 쓰면 0 근처에서 뺄셈으로 유효 자릿수를 잃습니다.
+#[inline(always)]
+pub(crate) fn tanh_fast(x: f32) -> f32 {
+    let z = x * x;
+    let mut p = -5.704_988_7e-3;
+    for c in [2.063_909e-2, -5.373_971_6e-2, 1.333_144_2e-1, -3.333_328e-1] {
+        p = p * z + c;
+    }
+    let small = p * z * x + x;
+    let large = 1.0 - 2.0 / (exp_fast(2.0 * x.abs()) + 1.0);
+    // 두 식을 모두 계산하고 고름: 분기가 아닌 선택이라 벡터화됨. 부호는 입력에서 가져옴 (`-0.0` 포함)
+    (if x.abs() < 0.625 { small } else { large }).copysign(x)
+}
+
 /// GELU 계산 상수: sqrt(2/pi)
 const GELU_C: f32 = 0.797_884_6;
 
 /// GELU 내부용 tanh: `1 - 2 / (e^{2z} + 1)`. 표준 `tanh`보다 약 4배 빠르고 절대 오차는 2e-7 이하입니다
 /// (0 근처에서는 상대 오차가 커지므로 `Tanh` 연산 자체에는 쓰지 않음).
-#[inline]
+#[inline(always)]
 fn gelu_tanh(z: f32) -> f32 {
-    1.0 - 2.0 / ((2.0 * z).exp() + 1.0)
+    1.0 - 2.0 / (exp_fast(2.0 * z) + 1.0)
+}
+
+/// 분기 없는 `e^x` (루프 안에서 SIMD로 벡터화됨). 상대 오차 1e-7 이하이고, `e^0 = 1`은 정확하며
+/// 넘침은 `inf`, 아래넘침은 0, NaN은 NaN으로 표준 `exp`와 같게 처리합니다.
+///
+/// `x = n·ln2 + r`로 나눠 `e^r`을 다항식으로 구하고 `2^n`을 곱합니다 (Cephes `expf` 계수).
+#[inline(always)]
+pub(crate) fn exp_fast(x: f32) -> f32 {
+    // 범위 밖 입력을 잘라 둠: 89 이상은 결과가 inf, -104 이하는 0
+    let x = x.clamp(-104.0, 89.0);
+    // 큰 수를 더했다 빼서 반올림 (SSE2에는 벡터 반올림 명령이 없음)
+    const ROUND: f32 = 12_582_912.0;
+    let n = (x * std::f32::consts::LOG2_E + ROUND) - ROUND;
+    let r = x - n * 0.693_359_4 - n * -2.121_944_4e-4;
+    let mut p = 1.987_569_1e-4;
+    for c in [1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 0.5] {
+        p = p * r + c;
+    }
+    let y = p * r * r + r + 1.0;
+    // 2^n을 둘로 나눠 곱함: 한 번에 곱하면 결과가 유한한데도 2^128이 inf가 됨
+    let half = n as i32 >> 1;
+    let pow2 = |e: i32| f32::from_bits(((e + 127) as u32) << 23);
+    y * pow2(half) * pow2(n as i32 - half)
 }
 
 impl UnaryOp {
     /// 스칼라 값에 단항 연산자를 적용합니다.
-    #[inline]
+    #[inline(always)]
     pub fn apply(self, x: f32) -> f32 {
         match self {
             UnaryOp::Neg => -x,
-            UnaryOp::Exp => x.exp(),
+            UnaryOp::Exp => exp_fast(x),
             UnaryOp::Log => x.ln(),
             UnaryOp::Relu => x.max(0.0),
-            UnaryOp::Sigmoid => 1.0 / (1.0 + (-x).exp()),
-            UnaryOp::Tanh => x.tanh(),
+            UnaryOp::Sigmoid => 1.0 / (1.0 + exp_fast(-x)),
+            UnaryOp::Tanh => tanh_fast(x),
             UnaryOp::Sqrt => x.sqrt(),
             UnaryOp::Gelu => 0.5 * x * (1.0 + gelu_tanh(GELU_C * (x + 0.044715 * x * x * x))),
             UnaryOp::Abs => x.abs(),
@@ -85,7 +126,7 @@ impl UnaryOp {
     }
 
     /// 입력 `x`와 출력 `y`가 주어졌을 때의 도함수 `dy/dx`를 계산합니다 (역전파용).
-    #[inline]
+    #[inline(always)]
     pub fn derivative(self, x: f32, y: f32) -> f32 {
         match self {
             UnaryOp::Neg => -1.0,

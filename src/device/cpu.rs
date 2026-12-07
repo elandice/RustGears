@@ -2,6 +2,7 @@
 
 use super::backend::{Backend, BinaryOp, UnaryOp};
 use rayon::prelude::*;
+use std::mem::MaybeUninit;
 
 /// 병렬 오버헤드를 피하기 위해 이 개수 미만의 요소는 호출 스레드에서 동기 실행합니다.
 const PAR_THRESHOLD: usize = 32 * 1024;
@@ -28,48 +29,203 @@ impl Backend for CpuBackend {
     }
 
     fn binary(&self, op: BinaryOp, a: &[f32], b: &[f32]) -> Vec<f32> {
-        debug_assert_eq!(a.len(), b.len());
-        if a.len() >= PAR_THRESHOLD {
-            a.par_iter().zip(b.par_iter()).map(|(&x, &y)| op.apply(x, y)).collect()
-        } else {
-            a.iter().zip(b.iter()).map(|(&x, &y)| op.apply(x, y)).collect()
+        // 연산자를 루프 밖에서 고름: 루프 안에서 원소마다 match하면 벡터화되지 않음
+        match op {
+            BinaryOp::Add => map2(a, b, |x, y| BinaryOp::Add.apply(x, y)),
+            BinaryOp::Sub => map2(a, b, |x, y| BinaryOp::Sub.apply(x, y)),
+            BinaryOp::Mul => map2(a, b, |x, y| BinaryOp::Mul.apply(x, y)),
+            BinaryOp::Div => map2(a, b, |x, y| BinaryOp::Div.apply(x, y)),
         }
     }
 
     fn unary(&self, op: UnaryOp, a: &[f32]) -> Vec<f32> {
-        if a.len() >= PAR_THRESHOLD {
-            a.par_iter().map(|&x| op.apply(x)).collect()
-        } else {
-            a.iter().map(|&x| op.apply(x)).collect()
+        match op {
+            UnaryOp::Neg => map1(a, |x| UnaryOp::Neg.apply(x)),
+            UnaryOp::Exp => map1(a, |x| UnaryOp::Exp.apply(x)),
+            UnaryOp::Log => map1(a, |x| UnaryOp::Log.apply(x)),
+            UnaryOp::Relu => map1(a, |x| UnaryOp::Relu.apply(x)),
+            UnaryOp::Sigmoid => map1(a, |x| UnaryOp::Sigmoid.apply(x)),
+            UnaryOp::Tanh => map1(a, |x| UnaryOp::Tanh.apply(x)),
+            UnaryOp::Sqrt => map1(a, |x| UnaryOp::Sqrt.apply(x)),
+            UnaryOp::Gelu => map1(a, |x| UnaryOp::Gelu.apply(x)),
+            UnaryOp::Abs => map1(a, |x| UnaryOp::Abs.apply(x)),
         }
     }
+}
+
+/// `n`개 원소의 새 버퍼를 만들어 `fill(시작 위치, 조각)`으로 채웁니다.
+///
+/// 0으로 미리 채우지 않아 메모리를 한 번만 지나고, 큰 버퍼는 `unit`의 배수 크기(약 16K 원소) 조각으로
+/// 나눠 병렬로 채웁니다 (조각의 시작 위치는 항상 `unit`의 배수).
+///
+/// # Safety
+/// `fill`은 받은 조각의 모든 원소를 써야 합니다.
+pub(crate) unsafe fn build_with(n: usize, unit: usize, fill: impl Fn(usize, &mut [MaybeUninit<f32>]) + Sync) -> Vec<f32> {
+    let mut out = Vec::with_capacity(n);
+    let spare = &mut out.spare_capacity_mut()[..n];
+    if n >= PAR_THRESHOLD {
+        let chunk = unit.max(1) * (16 * 1024usize).div_ceil(unit.max(1));
+        spare.par_chunks_mut(chunk).enumerate().for_each(|(i, piece)| fill(i * chunk, piece));
+    } else {
+        fill(0, spare);
+    }
+    out.set_len(n);
+    out
+}
+
+/// 초기화되지 않은 조각을 `value`로 채워 일반 슬라이스로 돌려줍니다.
+///
+/// 큰 버퍼를 병렬로 쓸 때는 조각을 맡은 스레드가 직접 부르세요. 한 스레드가 전체를 미리 0으로 채우면
+/// 그 메모리가 그 코어의 캐시에 남아, 다른 코어가 쓸 때마다 캐시 줄을 넘겨받아야 합니다
+/// (측정: 풀링 역전파가 3.4배 느림).
+pub(crate) fn fill_uninit<T: Copy>(piece: &mut [MaybeUninit<T>], value: T) -> &mut [T] {
+    piece.fill(MaybeUninit::new(value));
+    // SAFETY: 방금 모든 원소를 초기화함
+    unsafe { &mut *(piece as *mut [MaybeUninit<T>] as *mut [T]) }
+}
+
+/// `out[i] = f(a[i], b[i])`. [`map1`]처럼 AVX2가 있으면 같은 루프를 AVX2로 컴파일한 쪽을 씁니다.
+pub(crate) fn map2(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
+    assert_eq!(a.len(), b.len(), "binary: operand size mismatch");
+    // SAFETY: 세 조각의 길이가 같아 `map2_loop`가 출력 조각의 모든 원소를 씀
+    unsafe {
+        build_with(a.len(), 1, |start, out| {
+            let end = start + out.len();
+            let (x, y) = (&a[start..end], &b[start..end]);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return map2_loop_avx2(x, y, out, &f);
+            }
+            map2_loop(x, y, out, &f)
+        })
+    }
+}
+
+#[inline(always)]
+fn map2_loop(x: &[f32], y: &[f32], out: &mut [MaybeUninit<f32>], f: &impl Fn(f32, f32) -> f32) {
+    for ((o, &a), &b) in out.iter_mut().zip(x).zip(y) {
+        o.write(f(a, b));
+    }
+}
+
+/// [`map2_loop`]를 AVX2 명령어로 컴파일한 것 (곱셈-덧셈을 FMA로 합치지 않으므로 결과 값은 같음)
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn map2_loop_avx2(x: &[f32], y: &[f32], out: &mut [MaybeUninit<f32>], f: &impl Fn(f32, f32) -> f32) {
+    map2_loop(x, y, out, f)
+}
+
+/// `out[i] = f(a[i])`. AVX2가 있으면 같은 루프를 AVX2로 컴파일한 쪽을 씁니다 (exp 계열이 8개씩 벡터화됨).
+fn map1(a: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
+    // SAFETY: 두 조각의 길이가 같아 `map_loop`가 출력 조각의 모든 원소를 씀
+    unsafe {
+        build_with(a.len(), 1, |start, out| {
+            let x = &a[start..start + out.len()];
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return map_loop_avx2(x, out, &f);
+            }
+            map_loop(x, out, &f)
+        })
+    }
+}
+
+#[inline(always)]
+fn map_loop(x: &[f32], out: &mut [MaybeUninit<f32>], f: &impl Fn(f32) -> f32) {
+    for (o, &v) in out.iter_mut().zip(x) {
+        o.write(f(v));
+    }
+}
+
+/// [`map_loop`]를 AVX2 명령어로 컴파일한 것 (곱셈-덧셈을 FMA로 합치지 않으므로 결과 값은 같음)
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn map_loop_avx2(x: &[f32], out: &mut [MaybeUninit<f32>], f: &impl Fn(f32) -> f32) {
+    map_loop(x, out, f)
 }
 
 /// 캐시 블록화 및 AVX2+FMA 레지스터 블록화가 적용된 CPU 행렬 곱셈 (`C[m,n] = A[m,k] @ B[k,n]`).
 pub fn cpu_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     assert_eq!(a.len(), m * k, "matmul: lhs size mismatch");
     assert_eq!(b.len(), k * n, "matmul: rhs size mismatch");
-    let mut c = vec![0.0f32; m * n];
     if m == 0 || n == 0 || k == 0 {
-        return c;
+        return vec![0.0f32; m * n];
     }
     if m * k * n >= MATMUL_PAR_THRESHOLD && m >= 8 {
-        // 4행 레지스터 블록 단위로 나눕니다. 커널이 한 번에 훑는 `B` 패널(최대 256행)이 L2 캐시(1MB)를
-        // 넘으면 조각을 스레드당 4개꼴로 키워, 커널이 모아 둔 `B` 띠를 여러 행이 재사용하게 합니다
-        // (2048²에서 약 2배). 패널이 작을 때는 잘게 나눠야 코어 간 분배가 고릅니다.
         let big_panel = k.min(256) * n >= 256 * 1024;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if big_panel && m >= PACK_MIN_ROWS && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: avx2 및 fma 지원 여부를 방금 확인함
+            return unsafe { matmul_blocks(a, b, m, k, n) };
+        }
+        // 4행 레지스터 블록 단위로 나눕니다. AVX2가 없는 CPU에서 커널이 한 번에 훑는 `B` 패널(최대 256행)이
+        // L2 캐시(1MB)를 넘으면 조각을 스레드당 4개꼴로 키워, 커널이 모아 둔 `B` 띠를 여러 행이 재사용하게
+        // 합니다. 패널이 작을 때는 잘게 나눠야 코어 간 분배가 고릅니다.
         let threads = rayon::current_num_threads();
         let rows_per_chunk = if big_panel { m.div_ceil(threads * 4).max(PACK_MIN_ROWS).min(m.div_ceil(threads)).next_multiple_of(4) } else { 4 };
         let chunk_elems = rows_per_chunk * n;
-        c.par_chunks_mut(chunk_elems).enumerate().for_each(|(chunk_idx, c_chunk)| {
+        // 0 채우기는 조각을 맡은 스레드가 직접 함 (`fill_uninit` 참조)
+        let mut c = Vec::with_capacity(m * n);
+        c.spare_capacity_mut()[..m * n].par_chunks_mut(chunk_elems).enumerate().for_each(|(chunk_idx, piece)| {
+            let c_chunk = fill_uninit(piece, 0.0);
             let row_start = chunk_idx * rows_per_chunk;
             let num_rows = c_chunk.len() / n;
             let a_chunk = &a[row_start * k..(row_start + num_rows) * k];
             matmul_kernel(a_chunk, b, c_chunk, num_rows, k, n);
         });
+        // SAFETY: 위에서 모든 조각이 초기화됨
+        unsafe { c.set_len(m * n) };
+        c
     } else {
+        let mut c = vec![0.0f32; m * n];
         matmul_kernel(a, b, &mut c, m, k, n);
+        c
     }
+}
+
+/// 스레드마다 겹치지 않는 구역에만 쓰는 출력 버퍼의 포인터
+pub(crate) struct DisjointOut(pub(crate) *mut f32);
+// SAFETY: 쓰는 쪽이 작업마다 서로 다른 구역만 건드림
+unsafe impl Sync for DisjointOut {}
+
+/// 큰 `B` 패널용 병렬 행렬 곱: `C`를 `MC`행 x `NC`열 구역으로 나눠 구역 하나를 작업 하나로 삼습니다.
+///
+/// 행으로만 나누면 조각을 키울수록 `B` 띠를 덜 모으지만 코어 간 분배가 거칠어집니다. 열로도 나누면
+/// 띠는 128행이 재사용하면서 작업은 잘게 유지됩니다 (측정: 행 조각 방식보다 2048²에서 5~8%,
+/// 64x2048x2048처럼 행이 적은 모양에서 30~45% 빠름).
+///
+/// # Safety
+/// AVX2와 FMA를 지원하는 CPU에서만 호출해야 합니다.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+unsafe fn matmul_blocks(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    // 구역의 `A` p 블록(128KB)과 `C`(32KB)가 L2 캐시에 머무는 크기
+    // (측정: 2048²에서 256행·128열까지는 같고, 512행 이상이나 32열 이하는 느림)
+    const MC: usize = 128;
+    const NC: usize = 64;
+    let m4 = m - m % 4;
+    let col_blocks = n.div_ceil(NC);
+    let mut c = Vec::with_capacity(m * n);
+    let out = DisjointOut(c.as_mut_ptr());
+    (0..m4.div_ceil(MC) * col_blocks).into_par_iter().for_each(|t| {
+        let out: &DisjointOut = &out;
+        let (i0, j0) = (t / col_blocks * MC, t % col_blocks * NC);
+        let (rows, j1) = (MC.min(m4 - i0), (j0 + NC).min(n));
+        // SAFETY: 호출자가 avx2/fma를 보장함. 구역 `[i0, i0 + rows) x [j0, j1)`은 작업마다 겹치지 않고
+        // `c`의 용량 안이며, 맡은 스레드가 0으로 채운 뒤에만 읽음 (`fill_uninit` 참조)
+        unsafe {
+            let c_rows = out.0.add(i0 * n);
+            for r in 0..rows {
+                std::ptr::write_bytes(c_rows.add(r * n + j0), 0, j1 - j0);
+            }
+            for p0 in (0..k).step_by(AVX2_KC) {
+                avx2_block(a.as_ptr().add(i0 * k), b.as_ptr(), c_rows, rows, k, n, p0, AVX2_KC.min(k - p0), j0..j1);
+            }
+        }
+    });
+    // 4행 블록에 들어가지 못한 남은 행
+    let tail = &mut c.spare_capacity_mut()[m4 * n..m * n];
+    matmul_kernel(&a[m4 * k..], b, fill_uninit(tail, 0.0), m - m4, k, n);
+    c.set_len(m * n);
     c
 }
 
@@ -84,6 +240,11 @@ pub fn cpu_matmul_tn(a: &[f32], g: &[f32], m: usize, k: usize, n: usize) -> Vec<
     const ROWS: usize = 64;
     // 구간별 누적 버퍼(k*n)가 입력보다 커지면 합치는 비용이 이득을 넘음
     if m < 8 * ROWS || n > m || k == 0 || n == 0 || m * k * n < MATMUL_PAR_THRESHOLD {
+        if n * (m + k) < m * k {
+            // 출력이 좁으면(분류기 마지막 층 등) 큰 `a` 대신 작은 `g`와 결과를 전치: `(g^T @ a)^T`
+            let gt = crate::tensor::shape::transpose2d(g, m, n);
+            return crate::tensor::shape::transpose2d(&cpu_matmul(&gt, a, n, m, k), n, k);
+        }
         let mut at = vec![0.0f32; m * k];
         crate::tensor::shape::transpose2d_into(a, m, k, &mut at);
         return cpu_matmul(&at, g, k, m, n);
@@ -125,6 +286,14 @@ pub fn cpu_matmul_serial(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> 
 #[inline]
 pub fn cpu_matmul_into(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     c.fill(0.0);
+    if m > 0 && n > 0 && k > 0 {
+        matmul_kernel(a, b, c, m, k, n);
+    }
+}
+
+/// `c`를 지우지 않고 행렬 곱 결과를 더하는 단일 스레드 함수 (`C[m, n] += A[m, k] @ B[k, n]`).
+#[inline]
+pub fn cpu_matmul_add_into(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     if m > 0 && n > 0 && k > 0 {
         matmul_kernel(a, b, c, m, k, n);
     }
@@ -338,7 +507,7 @@ fn matmul_scalar_streamed(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usiz
     }
 }
 
-/// 4x16 YMM 레지스터 블록 및 캐시 블록화(`KC = 256`)가 적용된 AVX2+FMA 마이크로커널
+/// 4x16 YMM 레지스터 블록 및 캐시 블록화(`AVX2_KC = 256`)가 적용된 AVX2+FMA 커널
 ///
 /// 루프 순서는 `p 블록 → 16열 띠 → 행`입니다. `B`의 `KC x 16` 띠(16KB)를 연속 버퍼로 모아 두고
 /// 모든 행이 재사용하므로, 띠가 L1 캐시에 머뭅니다 (`n`이 2의 거듭제곱일 때 `B`를 보폭 `n`으로
@@ -349,12 +518,6 @@ fn matmul_scalar_streamed(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usiz
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn matmul_avx2(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    const KC: usize = 256;
     let m4 = m - m % 4;
     if m4 < m {
         matmul_rows(&a[m4 * k..], b, &mut c[m4 * n..], k, n, |x, y, acc| x.mul_add(y, acc));
@@ -362,108 +525,96 @@ unsafe fn matmul_avx2(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n
     if m4 == 0 {
         return;
     }
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let c_ptr = c.as_mut_ptr();
+    for p0 in (0..k).step_by(AVX2_KC) {
+        avx2_block(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), m4, k, n, p0, AVX2_KC.min(k - p0), 0..n);
+    }
+}
+
+/// AVX2 커널이 한 번에 처리하는 `B`의 행 수 (p 블록)
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const AVX2_KC: usize = 256;
+
+/// 4x16 레지스터 블록 (누적 YMM 레지스터 8개): `C[4, 16] += A[4, kc] @ B[kc, 16]`.
+/// `a`와 `c`의 행 간격은 `a_stride`, `c_stride`이고, `b`의 p번째 행은 `b + p * b_stride`입니다.
+///
+/// 6x16 블록은 큰 행렬 곱 단독으로는 2~7% 빠르지만, 합성곱 순전파(32x144x32 조각)가 4~12% 느려져 쓰지 않습니다.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn avx2_micro(a: *const f32, a_stride: usize, b: *const f32, b_stride: usize, c: *mut f32, c_stride: usize, kc: usize) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+    for (r, row) in acc.iter_mut().enumerate() {
+        *row = [_mm256_loadu_ps(c.add(r * c_stride)), _mm256_loadu_ps(c.add(r * c_stride + 8))];
+    }
+    for p in 0..kc {
+        let bp = b.add(p * b_stride);
+        let (b0, b1) = (_mm256_loadu_ps(bp), _mm256_loadu_ps(bp.add(8)));
+        for (r, row) in acc.iter_mut().enumerate() {
+            let av = _mm256_set1_ps(*a.add(r * a_stride + p));
+            row[0] = _mm256_fmadd_ps(av, b0, row[0]);
+            row[1] = _mm256_fmadd_ps(av, b1, row[1]);
+        }
+    }
+    for (r, row) in acc.iter().enumerate() {
+        _mm256_storeu_ps(c.add(r * c_stride), row[0]);
+        _mm256_storeu_ps(c.add(r * c_stride + 8), row[1]);
+    }
+}
+
+/// p 블록 하나를 `C`의 `cols` 열에만 더합니다: `C[m4, cols] += A[.., p0..p0 + kc] @ B[p0..p0 + kc, cols]`
+/// (`m4`는 4의 배수, `cols`의 시작은 16의 배수. 포인터는 각각 `[m4, k]`, `[k, n]`, `[m4, n]` 행렬의 시작).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn avx2_block(a_ptr: *const f32, b_ptr: *const f32, c_ptr: *mut f32, m4: usize, k: usize, n: usize, p0: usize, kc: usize, cols: std::ops::Range<usize>) {
     // 쓰기 전에 읽지 않으므로 초기화하지 않음 (작은 행렬에서 호출마다 16KB를 0으로 채우는 비용 제거)
-    let mut strip = std::mem::MaybeUninit::<[f32; KC * 16]>::uninit();
+    let mut strip = std::mem::MaybeUninit::<[f32; AVX2_KC * 16]>::uninit();
     let strip = strip.as_mut_ptr() as *mut f32;
     // 좁은 띠에서 `C` 4행을 16열로 넓혀 담는 버퍼 (남는 칸은 0으로 유지됨)
     let mut c_wide = [0.0f32; 4 * 16];
     let c_wide = c_wide.as_mut_ptr();
 
-    let mut p0 = 0;
-    while p0 < k {
-        let p1 = (p0 + KC).min(k);
-        let kc = p1 - p0;
-        let mut j = 0;
+    let mut j = cols.start;
 
-        while j < n {
-            let width = (n - j).min(16);
-            let narrow = width < 16;
-            // (bs, stride): 이번 띠의 p번째 행은 `bs + p * stride`
-            let (bs, stride) = if narrow || (m >= PACK_MIN_ROWS && n >= PACK_MIN_COLS) {
-                if narrow {
-                    std::ptr::write_bytes(strip, 0, kc * 16);
-                }
-                for p in 0..kc {
-                    std::ptr::copy_nonoverlapping(b_ptr.add((p0 + p) * n + j), strip.add(p * 16), width);
-                }
-                (strip as *const f32, 16)
-            } else {
-                (b_ptr.add(p0 * n + j), n)
-            };
-
-            // 4 x 16 레지스터 블록 (8개의 YMM 누적 레지스터)
-            let mut i = 0;
-            while i < m4 {
-                let (c0_ptr, c_stride) = if narrow {
-                    for r in 0..4 {
-                        std::ptr::copy_nonoverlapping(c_ptr.add((i + r) * n + j), c_wide.add(r * 16), width);
-                    }
-                    (c_wide, 16)
-                } else {
-                    (c_ptr.add(i * n + j), n)
-                };
-                let c1_ptr = c0_ptr.add(c_stride);
-                let c2_ptr = c1_ptr.add(c_stride);
-                let c3_ptr = c2_ptr.add(c_stride);
-                let a0_ptr = a_ptr.add(i * k + p0);
-                let a1_ptr = a_ptr.add((i + 1) * k + p0);
-                let a2_ptr = a_ptr.add((i + 2) * k + p0);
-                let a3_ptr = a_ptr.add((i + 3) * k + p0);
-
-                let mut c00 = _mm256_loadu_ps(c0_ptr);
-                let mut c01 = _mm256_loadu_ps(c0_ptr.add(8));
-                let mut c10 = _mm256_loadu_ps(c1_ptr);
-                let mut c11 = _mm256_loadu_ps(c1_ptr.add(8));
-                let mut c20 = _mm256_loadu_ps(c2_ptr);
-                let mut c21 = _mm256_loadu_ps(c2_ptr.add(8));
-                let mut c30 = _mm256_loadu_ps(c3_ptr);
-                let mut c31 = _mm256_loadu_ps(c3_ptr.add(8));
-
-                for p in 0..kc {
-                    let bp = bs.add(p * stride);
-                    let b0 = _mm256_loadu_ps(bp);
-                    let b1 = _mm256_loadu_ps(bp.add(8));
-
-                    let a0 = _mm256_set1_ps(*a0_ptr.add(p));
-                    c00 = _mm256_fmadd_ps(a0, b0, c00);
-                    c01 = _mm256_fmadd_ps(a0, b1, c01);
-
-                    let a1 = _mm256_set1_ps(*a1_ptr.add(p));
-                    c10 = _mm256_fmadd_ps(a1, b0, c10);
-                    c11 = _mm256_fmadd_ps(a1, b1, c11);
-
-                    let a2 = _mm256_set1_ps(*a2_ptr.add(p));
-                    c20 = _mm256_fmadd_ps(a2, b0, c20);
-                    c21 = _mm256_fmadd_ps(a2, b1, c21);
-
-                    let a3 = _mm256_set1_ps(*a3_ptr.add(p));
-                    c30 = _mm256_fmadd_ps(a3, b0, c30);
-                    c31 = _mm256_fmadd_ps(a3, b1, c31);
-                }
-
-                _mm256_storeu_ps(c0_ptr, c00);
-                _mm256_storeu_ps(c0_ptr.add(8), c01);
-                _mm256_storeu_ps(c1_ptr, c10);
-                _mm256_storeu_ps(c1_ptr.add(8), c11);
-                _mm256_storeu_ps(c2_ptr, c20);
-                _mm256_storeu_ps(c2_ptr.add(8), c21);
-                _mm256_storeu_ps(c3_ptr, c30);
-                _mm256_storeu_ps(c3_ptr.add(8), c31);
-
-                if narrow {
-                    for r in 0..4 {
-                        std::ptr::copy_nonoverlapping(c_wide.add(r * 16), c_ptr.add((i + r) * n + j), width);
-                    }
-                }
-                i += 4;
+    while j < cols.end {
+        let width = (cols.end - j).min(16);
+        let narrow = width < 16;
+        // (bs, stride): 이번 띠의 p번째 행은 `bs + p * stride`
+        let (bs, stride) = if narrow || (m4 >= PACK_MIN_ROWS && n >= PACK_MIN_COLS) {
+            if narrow {
+                std::ptr::write_bytes(strip, 0, kc * 16);
             }
-            j += 16;
-        }
+            for p in 0..kc {
+                std::ptr::copy_nonoverlapping(b_ptr.add((p0 + p) * n + j), strip.add(p * 16), width);
+            }
+            (strip as *const f32, 16)
+        } else {
+            (b_ptr.add(p0 * n + j), n)
+        };
 
-        p0 = p1;
+        let mut i = 0;
+        while i < m4 {
+            let a_rows = a_ptr.add(i * k + p0);
+            if narrow {
+                for r in 0..4 {
+                    std::ptr::copy_nonoverlapping(c_ptr.add((i + r) * n + j), c_wide.add(r * 16), width);
+                }
+                avx2_micro(a_rows, k, bs, stride, c_wide, 16, kc);
+                for r in 0..4 {
+                    std::ptr::copy_nonoverlapping(c_wide.add(r * 16), c_ptr.add((i + r) * n + j), width);
+                }
+            } else {
+                avx2_micro(a_rows, k, bs, stride, c_ptr.add(i * n + j), n, kc);
+            }
+            i += 4;
+        }
+        j += 16;
     }
 }
 

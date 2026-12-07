@@ -2,7 +2,8 @@
 
 use super::{shape, Tensor};
 use crate::autograd;
-use crate::device::cpu::{cpu_matmul_into, cpu_matmul_nt_add_into, cpu_matmul_serial, cpu_matmul_tn, MATMUL_PAR_THRESHOLD};
+use crate::device::cpu::{build_with, fill_uninit, cpu_matmul_add_into, cpu_matmul_into, cpu_matmul_serial, cpu_matmul_tn, map2, MATMUL_PAR_THRESHOLD};
+use crate::device::backend::exp_fast;
 use crate::device::{BinaryOp, Device, UnaryOp};
 use crate::kernels;
 use rayon::prelude::*;
@@ -72,26 +73,44 @@ fn block_pattern(a: &[usize], b: &[usize]) -> Option<(usize, usize)> {
 }
 
 /// `x`(a 형상)의 각 원소를 블록 패턴으로 짝지어진 `b` 원소와 함께 `f`에 적용합니다.
-fn block_map(x: &[f32], b: &[f32], inner: usize, f: impl Fn(f32, f32) -> f32) -> Vec<f32> {
-    let mut out = vec![0.0f32; x.len()];
+fn block_map(x: &[f32], b: &[f32], inner: usize, f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
     if x.is_empty() {
-        return out;
+        return Vec::new();
     }
-    if inner == 1 {
-        for (ro, rx) in out.chunks_mut(b.len()).zip(x.chunks(b.len())) {
-            for ((o, &xv), &bv) in ro.iter_mut().zip(rx).zip(b) {
-                *o = f(xv, bv);
+    // 조각 경계를 `b` 한 바퀴(inner == 1) 또는 한 블록(inner > 1)에 맞춤
+    let unit = if inner == 1 { b.len() } else { inner };
+    // SAFETY: 출력 조각과 같은 범위의 `x` 조각을 같은 크기로 나눠 짝지으므로 모든 원소가 쓰임
+    unsafe {
+        build_with(x.len(), unit, |start, out| {
+            let xs = &x[start..start + out.len()];
+            if inner == 1 {
+                for (ro, rx) in out.chunks_mut(b.len()).zip(xs.chunks(b.len())) {
+                    for ((o, &xv), &bv) in ro.iter_mut().zip(rx).zip(b) {
+                        o.write(f(xv, bv));
+                    }
+                }
+            } else {
+                for (j, (ro, rx)) in out.chunks_mut(inner).zip(xs.chunks(inner)).enumerate() {
+                    let bv = b[(start / inner + j) % b.len()];
+                    for (o, &xv) in ro.iter_mut().zip(rx) {
+                        o.write(f(xv, bv));
+                    }
+                }
             }
-        }
-    } else {
-        for (j, (ro, rx)) in out.chunks_mut(inner).zip(x.chunks(inner)).enumerate() {
-            let bv = b[j % b.len()];
-            for (o, &xv) in ro.iter_mut().zip(rx) {
-                *o = f(xv, bv);
-            }
+        })
+    }
+}
+
+/// `f(x)`의 합계를 8개 누적기로 나눠 구합니다 (순차 합산과 달리 SIMD로 벡터화됨).
+pub(crate) fn lane_sum(xs: &[f32], f: impl Fn(f32) -> f32) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (chunks, rest) = xs.as_chunks::<8>();
+    for chunk in chunks {
+        for (a, &v) in acc.iter_mut().zip(chunk) {
+            *a += f(v);
         }
     }
-    out
+    acc.iter().sum::<f32>() + rest.iter().map(|&v| f(v)).sum::<f32>()
 }
 
 /// 블록 패턴의 역방향: `g`(a 형상)를 `b`의 각 원소 위치로 합산합니다. `a`가 주어지면 `g * a`를 합산합니다.
@@ -107,11 +126,17 @@ fn block_reduce(g: &[f32], a: Option<&[f32]>, d: usize, inner: usize) -> Vec<f32
                 None => out.iter_mut().zip(rg).for_each(|(o, &gv)| *o += gv),
             }
         }
+    } else if a.is_none() && g.len() >= 32 * 1024 {
+        // 큰 입력: `b` 한 바퀴(d개 블록)씩 병렬로 합산한 뒤 순서대로 더함 (아래 순차 경로와 덧셈 순서가 같음)
+        let rounds: Vec<Vec<f32>> = g.par_chunks(d * inner).map(|round| round.chunks(inner).map(|rg| lane_sum(rg, |v| v)).collect()).collect();
+        for round in rounds {
+            out.iter_mut().zip(round).for_each(|(o, s)| *o += s);
+        }
     } else {
         for (j, rg) in g.chunks(inner).enumerate() {
             out[j % d] += match a {
                 Some(a) => rg.iter().zip(&a[j * inner..(j + 1) * inner]).map(|(&gv, &av)| gv * av).sum::<f32>(),
-                None => rg.iter().sum::<f32>(),
+                None => lane_sum(rg, |v| v),
             };
         }
     }
@@ -310,23 +335,19 @@ impl Tensor {
             unary_name(op),
             Box::new(move |g| {
                 let xd = x.data();
-                let big = g.len() >= 32 * 1024;
-                let grad = if matches!(op, UnaryOp::Relu) {
-                    let d = |(&gv, &xv): (&f32, &f32)| if xv > 0.0 { gv } else { 0.0 };
-                    if big {
-                        g.par_iter().zip(xd.par_iter()).map(d).collect()
-                    } else {
-                        g.iter().zip(xd.iter()).map(d).collect()
-                    }
-                } else {
-                    // 출력값을 쓰지 않는 연산에는 y 자리에 x를 넘김 (derivative가 무시함)
-                    let ys: &[f32] = if needs_y { &yc } else { &xd };
-                    let d = |((&gv, &xv), &yv): ((&f32, &f32), &f32)| gv * op.derivative(xv, yv);
-                    if big {
-                        g.par_iter().zip(xd.par_iter()).zip(ys.par_iter()).map(d).collect()
-                    } else {
-                        g.iter().zip(xd.iter()).zip(ys.iter()).map(d).collect()
-                    }
+                // 도함수는 연산마다 입력 x나 출력 y 중 하나만 쓰므로 그쪽만 넘김
+                let v: &[f32] = if needs_y { &yc } else { &xd };
+                // 연산자를 루프 밖에서 고름: 루프 안에서 원소마다 match하면 벡터화되지 않음
+                let grad = match op {
+                    UnaryOp::Relu => map2(g, v, |gv, v| if v > 0.0 { gv } else { 0.0 }),
+                    UnaryOp::Neg => map2(g, v, |gv, v| gv * UnaryOp::Neg.derivative(v, v)),
+                    UnaryOp::Exp => map2(g, v, |gv, v| gv * UnaryOp::Exp.derivative(v, v)),
+                    UnaryOp::Log => map2(g, v, |gv, v| gv * UnaryOp::Log.derivative(v, v)),
+                    UnaryOp::Sigmoid => map2(g, v, |gv, v| gv * UnaryOp::Sigmoid.derivative(v, v)),
+                    UnaryOp::Tanh => map2(g, v, |gv, v| gv * UnaryOp::Tanh.derivative(v, v)),
+                    UnaryOp::Sqrt => map2(g, v, |gv, v| gv * UnaryOp::Sqrt.derivative(v, v)),
+                    UnaryOp::Gelu => map2(g, v, |gv, v| gv * UnaryOp::Gelu.derivative(v, v)),
+                    UnaryOp::Abs => map2(g, v, |gv, v| gv * UnaryOp::Abs.derivative(v, v)),
                 };
                 vec![Some(grad)]
             }),
@@ -378,19 +399,27 @@ impl Tensor {
     /// `[..., k] @ [k, n]`, `[b, m, k] @ [b, k, n]`, `[k] @ [k, n]`을 지원합니다.
     pub fn matmul(&self, other: &Tensor) -> Tensor {
         match (self.ndim(), other.ndim()) {
-            (a, 2) if a >= 2 => self.mm(other),
+            (a, 2) if a >= 2 => self.mm(other, None),
             (1, 2) => {
                 let k = self.shape()[0];
                 let n = other.shape()[1];
-                self.reshape(&[1, k]).mm(other).reshape(&[n])
+                self.reshape(&[1, k]).mm(other, None).reshape(&[n])
             }
             (3, 3) => self.bmm(other),
             (a, b) => panic!("matmul: unsupported ranks {a} and {b} (shapes {:?}, {:?})", self.shape(), other.shape()),
         }
     }
 
+    /// `[..., k] @ [k, n] + bias[n]` (`Linear` 레이어용). 편향을 별도의 덧셈 연산으로 두면 역전파에서
+    /// 기울기 전체를 한 번 더 복사하게 됩니다.
+    pub(crate) fn linear(&self, weight: &Tensor, bias: Option<&Tensor>) -> Tensor {
+        assert!(self.ndim() >= 2 && weight.ndim() == 2, "linear: expected [..., in] input and [in, out] weight");
+        self.mm(weight, bias)
+    }
+
     /// `[..., k] @ [k, n] -> [..., n]`: 앞쪽 차원들은 복사 없이 행으로 펼쳐 한 번의 행렬 곱으로 처리합니다.
-    fn mm(&self, other: &Tensor) -> Tensor {
+    /// `bias`(`[n]`)가 있으면 각 행에 더합니다.
+    fn mm(&self, other: &Tensor, bias: Option<&Tensor>) -> Tensor {
         assert_same_device(self, other, "matmul");
         let lead = &self.shape()[..self.ndim() - 1];
         let (m, k) = (lead.iter().product::<usize>(), self.shape()[self.ndim() - 1]);
@@ -399,13 +428,30 @@ impl Tensor {
         out_shape.push(n);
         assert_eq!(k, k2, "matmul: shape mismatch {:?} @ {:?}", self.shape(), other.shape());
         let be = self.backend();
-        let out = with_pair(self, other, |a, b| be.matmul(a, b, m, k, n));
+        let mut out = with_pair(self, other, |a, b| be.matmul(a, b, m, k, n));
+        if let Some(bias) = bias {
+            assert_same_device(self, bias, "linear");
+            assert_eq!(bias.shape(), [n], "linear: bias must be [out_features]");
+            let bd = bias.data();
+            let bd: &[f32] = &bd;
+            let add = |rows: &mut [f32]| {
+                for row in rows.chunks_exact_mut(n.max(1)) {
+                    row.iter_mut().zip(bd).for_each(|(v, &b)| *v += b);
+                }
+            };
+            if out.len() >= 32 * 1024 {
+                out.par_chunks_mut(n * (16 * 1024usize).div_ceil(n)).for_each(add);
+            } else {
+                add(&mut out);
+            }
+        }
         let (a, b) = (self.clone(), other.clone());
+        let need_gbias = bias.is_some_and(|b| b.requires_grad());
         Tensor::from_op(
             out,
             out_shape,
             self.device(),
-            vec![self.clone(), other.clone()],
+            [self, other].into_iter().chain(bias).cloned().collect(),
             "MmBackward",
             Box::new(move |g| {
                 let ga = a.requires_grad().then(|| {
@@ -420,7 +466,9 @@ impl Tensor {
                         be.matmul(&at, g, k, m, n)
                     }
                 });
-                vec![ga, gb]
+                // 편향 기울기: 열별 합
+                let gbias = need_gbias.then(|| block_reduce(g, None, n, 1));
+                vec![ga, gb, gbias]
             }),
         )
     }
@@ -678,21 +726,26 @@ impl Tensor {
             vec![self.clone()],
             "SoftmaxBackward",
             Box::new(move |g| {
-                let mut gx = vec![0.0; g.len()];
                 if inner == 1 && size > 0 {
                     let row = |((gxr, gr), yr): ((&mut [f32], &[f32]), &[f32])| {
-                        let dot: f32 = gr.iter().zip(yr).map(|(a, b)| a * b).sum();
+                        // g·y를 먼저 출력 자리에 써서 8개 누적기로 합산 (순차 합산은 벡터화되지 않음)
+                        gxr.iter_mut().zip(gr).zip(yr).for_each(|((dst, &gv), &yv)| *dst = gv * yv);
+                        let dot = lane_sum(gxr, |v| v);
                         for ((dst, &gv), &yv) in gxr.iter_mut().zip(gr).zip(yr) {
                             *dst = yv * (gv - dot);
                         }
                     };
-                    if g.len() >= 32 * 1024 {
-                        gx.par_chunks_mut(size).zip(g.par_chunks(size)).zip(yc.par_chunks(size)).for_each(row);
-                    } else {
-                        gx.chunks_mut(size).zip(g.chunks(size)).zip(yc.chunks(size)).for_each(row);
-                    }
+                    // SAFETY: `fill_uninit`이 조각의 모든 원소를 씀
+                    let gx = unsafe {
+                        build_with(g.len(), size, |start, piece| {
+                            let range = start..start + piece.len();
+                            let rows = g[range.clone()].chunks(size).zip(yc[range].chunks(size));
+                            fill_uninit(piece, 0.0).chunks_mut(size).zip(rows).for_each(|(gxr, (gr, yr))| row(((gxr, gr), yr)));
+                        })
+                    };
                     return vec![Some(gx)];
                 }
+                let mut gx = vec![0.0; g.len()];
                 for o in 0..outer {
                     for i in 0..inner {
                         let idx = |j: usize| (o * size + j) * inner + i;
@@ -754,6 +807,12 @@ impl Tensor {
 
     /// 2차원 합성곱 연산: `self`: `[N, C, H, W]`, `weight`: `[O, C, k, k]` -> `[N, O, OH, OW]`
     pub fn conv2d(&self, weight: &Tensor, stride: usize, padding: usize) -> Tensor {
+        self.conv2d_bias(weight, None, stride, padding)
+    }
+
+    /// [`Tensor::conv2d`]에 채널별 편향 `[O]` 덧셈을 합친 연산 (`Conv2d` 레이어용).
+    /// 편향을 별도의 덧셈 연산으로 두면 순전파·역전파에서 출력 전체를 한 번씩 더 훑고 복사하게 됩니다.
+    pub(crate) fn conv2d_bias(&self, weight: &Tensor, bias: Option<&Tensor>, stride: usize, padding: usize) -> Tensor {
         assert_same_device(self, weight, "conv2d");
         assert_eq!(self.ndim(), 4, "conv2d input must be [N,C,H,W], got {:?}", self.shape());
         assert_eq!(weight.ndim(), 4, "conv2d weight must be [O,C,k,k]");
@@ -762,16 +821,27 @@ impl Tensor {
         assert!(wc == c && k == k2, "conv2d: weight {:?} incompatible with input {:?}", weight.shape(), self.shape());
         let be = self.backend();
         let mm = |a: &[f32], b: &[f32], m: usize, kk: usize, nn: usize| be.matmul(a, b, m, kk, nn);
-        let (out, oh, ow) = with_pair(self, weight, |x, wt| kernels::conv2d_forward(x, wt, n, c, h, w, o, k, stride, padding, &mm));
+        if let Some(b) = bias {
+            assert_same_device(self, b, "conv2d");
+            assert_eq!(b.shape(), [o], "conv2d: bias must be [O]");
+        }
+        let (out, oh, ow) = {
+            let bd = bias.map(|b| b.data());
+            let bd = bd.as_ref().map(|d| &d[..]);
+            with_pair(self, weight, |x, wt| kernels::conv2d_forward_bias(x, wt, bd, n, c, h, w, o, k, stride, padding, &mm))
+        };
         let (x, wt) = (self.clone(), weight.clone());
+        let need_gbias = bias.is_some_and(|b| b.requires_grad());
         Tensor::from_op(
             out,
             vec![n, o, oh, ow],
             self.device(),
-            vec![self.clone(), weight.clone()],
+            [self, weight].into_iter().chain(bias).cloned().collect(),
             "Conv2dBackward",
             Box::new(move |g| {
                 let l = oh * ow;
+                // 편향 기울기: 채널별 합
+                let gbias = need_gbias.then(|| block_reduce(g, None, o, l));
                 let ckk = c * k * k;
                 let img_stride = c * h * w;
                 let out_stride = o * l;
@@ -780,34 +850,44 @@ impl Tensor {
                 let xd = x.data();
                 let wd = wt.data();
                 let wt_t = if need_gx { shape::transpose2d(&wd, o, ckk) } else { Vec::new() };
+                // 가중치 기울기는 전치된 형태 `gw^T[ckk, o] += cols[ckk, l] @ gb^T[l, o]`로 누적합니다
+                // (4x16 블록 커널을 쓰기 위함; 작은 `gb`만 전치하면 됨).
 
                 if n >= 2 && (need_gw || need_gx) {
-                    let mut gx = need_gx.then(|| vec![0.0f32; n * img_stride]);
-                    let gw = if let Some(gx_slice) = gx.as_mut() {
-                        let gw_reduced = gx_slice
+                    // 병렬 조각마다 임시 버퍼(cols 등)를 새로 만들므로 조각을 스레드당 2개꼴로 묶음
+                    // (측정: 이미지 1장씩 나누면 15% 느리고, 스레드당 1개로 묶으면 분배가 고르지 않아 더 느림)
+                    let min_len = n.div_ceil(2 * rayon::current_num_threads());
+                    let mut gx = need_gx.then(|| Vec::with_capacity(n * img_stride));
+                    let gw = if let Some(gx_buf) = gx.as_mut() {
+                        let gw_reduced = gx_buf.spare_capacity_mut()[..n * img_stride]
                             .par_chunks_mut(img_stride)
                             .enumerate()
+                            .with_min_len(min_len)
                             .fold(
                                 || {
                                     (
                                         vec![0.0f32; if need_gw { o * ckk } else { 0 }],
                                         vec![0.0f32; if need_gw { ckk * l } else { 0 }],
                                         vec![0.0f32; ckk * l],
+                                        vec![0.0f32; if need_gw { o * l } else { 0 }],
                                     )
                                 },
-                                |(mut gw_acc, mut cols, mut dcols), (b, gx_b)| {
+                                |(mut gw_acc, mut cols, mut dcols, mut gbt), (b, piece)| {
+                                    // 0 채우기는 조각을 맡은 스레드가 직접 함 (`fill_uninit` 참조)
+                                    let gx_b = fill_uninit(piece, 0.0);
                                     let gb = &g[b * out_stride..(b + 1) * out_stride];
                                     if need_gw {
                                         let img = &xd[b * img_stride..(b + 1) * img_stride];
                                         kernels::im2col_into(img, c, h, w, k, stride, padding, oh, ow, &mut cols);
-                                        cpu_matmul_nt_add_into(gb, &cols, &mut gw_acc, o, ckk, l);
+                                        shape::transpose2d_into(gb, o, l, &mut gbt);
+                                        cpu_matmul_add_into(&cols, &gbt, &mut gw_acc, ckk, l, o);
                                     }
                                     cpu_matmul_into(&wt_t, gb, &mut dcols, ckk, o, l);
                                     kernels::col2im(&dcols, c, h, w, k, stride, padding, gx_b);
-                                    (gw_acc, cols, dcols)
+                                    (gw_acc, cols, dcols, gbt)
                                 },
                             )
-                            .map(|(gw_acc, _, _)| gw_acc)
+                            .map(|(gw_acc, _, _, _)| gw_acc)
                             .reduce(
                                 || vec![0.0f32; if need_gw { o * ckk } else { 0 }],
                                 |mut a, b| {
@@ -817,21 +897,25 @@ impl Tensor {
                                     a
                                 },
                             );
+                        // SAFETY: 위에서 모든 조각이 초기화됨
+                        unsafe { gx_buf.set_len(n * img_stride) };
                         need_gw.then_some(gw_reduced)
                     } else if need_gw {
                         let gw_reduced = (0..n)
                             .into_par_iter()
+                            .with_min_len(min_len)
                             .fold(
-                                || (vec![0.0f32; o * ckk], vec![0.0f32; ckk * l]),
-                                |(mut gw_acc, mut cols), b| {
+                                || (vec![0.0f32; o * ckk], vec![0.0f32; ckk * l], vec![0.0f32; o * l]),
+                                |(mut gw_acc, mut cols, mut gbt), b| {
                                     let gb = &g[b * out_stride..(b + 1) * out_stride];
                                     let img = &xd[b * img_stride..(b + 1) * img_stride];
                                     kernels::im2col_into(img, c, h, w, k, stride, padding, oh, ow, &mut cols);
-                                    cpu_matmul_nt_add_into(gb, &cols, &mut gw_acc, o, ckk, l);
-                                    (gw_acc, cols)
+                                    shape::transpose2d_into(gb, o, l, &mut gbt);
+                                    cpu_matmul_add_into(&cols, &gbt, &mut gw_acc, ckk, l, o);
+                                    (gw_acc, cols, gbt)
                                 },
                             )
-                            .map(|(gw_acc, _)| gw_acc)
+                            .map(|(gw_acc, _, _)| gw_acc)
                             .reduce(
                                 || vec![0.0f32; o * ckk],
                                 |mut a, b| {
@@ -845,23 +929,26 @@ impl Tensor {
                     } else {
                         None
                     };
-                    vec![gx, gw]
+                    // 누적값은 전치된 `[ckk, o]` 배치이므로 `[o, ckk]`로 되돌림
+                    vec![gx, gw.map(|t| shape::transpose2d(&t, ckk, o)), gbias]
                 } else {
                     let mut gw = vec![0.0f32; o * ckk];
                     let mut gx = need_gx.then(|| vec![0.0f32; n * img_stride]);
                     let mut cols = vec![0.0f32; ckk * l];
+                    let mut gbt = vec![0.0f32; o * l];
                     for b in 0..n {
                         let gb = &g[b * out_stride..(b + 1) * out_stride];
                         if need_gw {
                             kernels::im2col_into(&xd[b * img_stride..(b + 1) * img_stride], c, h, w, k, stride, padding, oh, ow, &mut cols);
-                            cpu_matmul_nt_add_into(gb, &cols, &mut gw, o, ckk, l);
+                            shape::transpose2d_into(gb, o, l, &mut gbt);
+                            cpu_matmul_add_into(&cols, &gbt, &mut gw, ckk, l, o);
                         }
                         if let Some(gx) = gx.as_mut() {
                             let dcols = cpu_matmul_serial(&wt_t, gb, ckk, o, l);
                             kernels::col2im(&dcols, c, h, w, k, stride, padding, &mut gx[b * img_stride..(b + 1) * img_stride]);
                         }
                     }
-                    vec![gx, need_gw.then_some(gw)]
+                    vec![gx, need_gw.then(|| shape::transpose2d(&gw, ckk, o)), gbias]
                 }
             }),
         )
@@ -870,6 +957,11 @@ impl Tensor {
     /// `[N, C, H, W]` 입력과 `[C, O, k, k]` 가중치에 대한 2차원 전치 합성곱 (Transposed Convolution).
     /// 정사각형 커널, 팽창 계수(dilation) 1 및 단일 그룹을 지원합니다.
     pub fn conv_transpose2d(&self, weight: &Tensor, stride: usize, padding: usize, output_padding: usize) -> Tensor {
+        self.conv_transpose2d_bias(weight, None, stride, padding, output_padding)
+    }
+
+    /// [`Tensor::conv_transpose2d`]에 채널별 편향 `[O]` 덧셈을 합친 연산 (`ConvTranspose2d` 레이어용; [`Tensor::conv2d_bias`]와 같은 이유).
+    pub(crate) fn conv_transpose2d_bias(&self, weight: &Tensor, bias: Option<&Tensor>, stride: usize, padding: usize, output_padding: usize) -> Tensor {
         assert_same_device(self, weight, "conv_transpose2d");
         assert_eq!(self.ndim(), 4, "conv_transpose2d input must be [N,C,H,W]");
         assert_eq!(weight.ndim(), 4, "conv_transpose2d weight must be [C,O,k,k]");
@@ -887,33 +979,64 @@ impl Tensor {
         };
         let (oh, ow) = (output_size(h), output_size(w));
         let (l, okk) = (h * w, o * k * k);
+        if let Some(b) = bias {
+            assert_same_device(self, b, "conv_transpose2d");
+            assert_eq!(b.shape(), [o], "conv_transpose2d: bias must be [O]");
+        }
         let be = self.backend();
-        let out = with_pair(self, weight, |x, wt| {
-            let wt_t = shape::transpose2d(wt, c, okk);
-            let mut out = vec![0.0; n * o * oh * ow];
-            for b in 0..n {
-                let cols = be.matmul(&wt_t, &x[b * c * l..(b + 1) * c * l], okk, c, l);
-                kernels::col2im(&cols, o, oh, ow, k, stride, padding, &mut out[b * o * oh * ow..(b + 1) * o * oh * ow]);
+        // 배치가 2 이상이고 연산량이 충분하면 이미지 단위로 병렬 처리 (`conv2d`와 같은 기준).
+        // 그때는 이미지마다 단일 스레드 커널을 쓰고, 아니면 백엔드 행렬 곱(큰 이미지 한 장의 내부 병렬·GPU)을 씁니다.
+        let parallel = n >= 2 && n * c * okk * l >= 16384;
+        let mm = move |a: &[f32], b: &[f32], m: usize, kk: usize, nn: usize| {
+            if parallel {
+                cpu_matmul_serial(a, b, m, kk, nn)
+            } else {
+                be.matmul(a, b, m, kk, nn)
             }
-            out
-        });
+        };
+        let out = {
+            let bd = bias.map(|b| b.data());
+            let bd = bd.as_ref().map(|d| &d[..]);
+            with_pair(self, weight, |x, wt| {
+                let wt_t = shape::transpose2d(wt, c, okk);
+                let mut out = vec![0.0; n * o * oh * ow];
+                for_each_batch(&mut out, o * oh * ow, parallel, || (), |_, b, out_b| {
+                    let cols = mm(&wt_t, &x[b * c * l..(b + 1) * c * l], okk, c, l);
+                    kernels::col2im(&cols, o, oh, ow, k, stride, padding, out_b);
+                    kernels::add_channel_bias(out_b, bd, oh * ow);
+                });
+                out
+            })
+        };
         let (x, wt) = (self.clone(), weight.clone());
-        Tensor::from_op(out, vec![n, o, oh, ow], self.device(), vec![self.clone(), weight.clone()], "ConvTranspose2dBackward", Box::new(move |g| {
-            let mut gx = x.requires_grad().then(|| vec![0.0; x.numel()]);
-            let mut gw = wt.requires_grad().then(|| vec![0.0; wt.numel()]);
-            for b in 0..n {
+        let need_gbias = bias.is_some_and(|b| b.requires_grad());
+        let inputs = [self, weight].into_iter().chain(bias).cloned().collect();
+        Tensor::from_op(out, vec![n, o, oh, ow], self.device(), inputs, "ConvTranspose2dBackward", Box::new(move |g| {
+            let (need_gx, need_gw) = (x.requires_grad(), wt.requires_grad());
+            let (xd, wd) = (x.data(), wt.data());
+            let (xd, wd): (&[f32], &[f32]) = (&xd, &wd);
+            // 이미지 한 장의 (입력 기울기, 가중치 기울기)
+            let per_image = |b: usize| {
                 let cols = kernels::im2col(&g[b * o * oh * ow..(b + 1) * o * oh * ow], o, oh, ow, k, stride, padding);
-                if let Some(gx) = gx.as_mut() {
-                    let gb = be.matmul(&wt.data(), &cols, c, okk, l);
-                    gx[b * c * l..(b + 1) * c * l].copy_from_slice(&gb);
+                let gx_b = need_gx.then(|| mm(wd, &cols, c, okk, l));
+                let gw_b = need_gw.then(|| mm(&xd[b * c * l..(b + 1) * c * l], &shape::transpose2d(&cols, okk, l), c, l, okk));
+                (gx_b, gw_b)
+            };
+            let parts: Vec<_> = if parallel { (0..n).into_par_iter().map(per_image).collect() } else { (0..n).map(per_image).collect() };
+            // 이미지 순서대로 이어 붙이고 더하므로 결과는 순차 실행과 같음
+            let mut gx = need_gx.then(|| Vec::with_capacity(n * c * l));
+            let mut gw = need_gw.then(|| vec![0.0; c * okk]);
+            for (gx_b, gw_b) in parts {
+                if let (Some(gx), Some(part)) = (gx.as_mut(), gx_b) {
+                    gx.extend(part);
                 }
-                if let Some(gw) = gw.as_mut() {
-                    let cols_t = shape::transpose2d(&cols, okk, l);
-                    let gb = be.matmul(&x.data()[b * c * l..(b + 1) * c * l], &cols_t, c, l, okk);
-                    gw.iter_mut().zip(gb).for_each(|(a, v)| *a += v);
+                if let (Some(gw), Some(part)) = (gw.as_mut(), gw_b) {
+                    gw.iter_mut().zip(part).for_each(|(a, v)| *a += v);
                 }
             }
-            vec![gx, gw]
+            // 편향 기울기: 채널별 합
+            let gbias = need_gbias.then(|| block_reduce(g, None, o, oh * ow));
+            vec![gx, gw, gbias]
         }))
     }
 
@@ -972,10 +1095,18 @@ impl Tensor {
             vec![self.clone()],
             "MaxPool2dBackward",
             Box::new(move |g| {
-                let mut gx = vec![0.0; numel];
-                for (gv, &i) in g.iter().zip(&arg) {
-                    gx[i] += gv;
-                }
+                let (plane, l) = (h * w, oh * ow);
+                // 최댓값 위치는 항상 자기 평면 안이므로, 평면 묶음마다 0으로 채운 뒤 그 안에서만 흩뿌립니다
+                // SAFETY: `fill_uninit`이 조각의 모든 원소를 씀
+                let gx = unsafe {
+                    build_with(numel, plane, |start, piece| {
+                        let gx = fill_uninit(piece, 0.0);
+                        let outputs = start / plane * l..(start + gx.len()) / plane * l;
+                        for (gv, &i) in g[outputs.clone()].iter().zip(&arg[outputs]) {
+                            gx[i - start] += gv;
+                        }
+                    })
+                };
                 vec![Some(gx)]
             }),
         )
@@ -1003,32 +1134,41 @@ fn for_each_batch<S>(
 
 /// 최댓값을 감산하여 오버플로를 방지하는 수치적으로 안정적인 소프트맥스 원시 계산 함수
 pub(crate) fn softmax_raw(x: &[f32], outer: usize, size: usize, inner: usize) -> Vec<f32> {
-    let mut y = vec![0.0; x.len()];
     if inner == 1 && size > 0 {
         // 마지막 차원 소프트맥스(어텐션, 분류기): 행 단위로 독립이라 큰 입력은 병렬 처리
         let row = |(yr, xr): (&mut [f32], &[f32])| {
-            let mx = xr.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut s = 0.0;
-            for (yv, &xv) in yr.iter_mut().zip(xr) {
-                *yv = (xv - mx).exp();
-                s += *yv;
+            // 최댓값도 8개 누적기로 나눠 구함: 하나로 이어 가면 벡터화되지 않아 행 길이만큼 순차 비교가 됨
+            let mut lanes = [f32::NEG_INFINITY; 8];
+            let (chunks, rest) = xr.as_chunks::<8>();
+            for chunk in chunks {
+                for (m, &v) in lanes.iter_mut().zip(chunk) {
+                    *m = if v > *m { v } else { *m };
+                }
             }
+            let mx = lanes.iter().chain(rest).copied().fold(f32::NEG_INFINITY, f32::max);
+            // 지수 계산과 합산을 나눠야 둘 다 벡터화됨 (한 루프에서 순차 합산하면 스칼라로 남음)
+            for (yv, &xv) in yr.iter_mut().zip(xr) {
+                *yv = exp_fast(xv - mx);
+            }
+            let s = lane_sum(yr, |v| v);
             yr.iter_mut().for_each(|v| *v /= s);
         };
-        if x.len() >= 32 * 1024 {
-            y.par_chunks_mut(size).zip(x.par_chunks(size)).for_each(row);
-        } else {
-            y.chunks_mut(size).zip(x.chunks(size)).for_each(row);
-        }
-        return y;
+        // SAFETY: `fill_uninit`이 조각의 모든 원소를 씀
+        return unsafe {
+            build_with(x.len(), size, |start, piece| {
+                let xs = &x[start..start + piece.len()];
+                fill_uninit(piece, 0.0).chunks_mut(size).zip(xs.chunks(size)).for_each(row);
+            })
+        };
     }
+    let mut y = vec![0.0; x.len()];
     for o in 0..outer {
         for i in 0..inner {
             let idx = |j: usize| (o * size + j) * inner + i;
             let mx = (0..size).map(|j| x[idx(j)]).fold(f32::NEG_INFINITY, f32::max);
             let mut s = 0.0;
             for j in 0..size {
-                let e = (x[idx(j)] - mx).exp();
+                let e = exp_fast(x[idx(j)] - mx);
                 y[idx(j)] = e;
                 s += e;
             }

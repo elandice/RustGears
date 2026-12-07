@@ -159,13 +159,15 @@ fn clip_grad_norm_returns_the_old_norm_and_rescales_every_gradient() {
 
 #[test]
 fn layer_norm_matches_the_composed_formula_and_finite_differences() {
-    // 19 = 8개 묶음 두 번 + 나머지 3개: 묶음 합산과 나머지 처리를 모두 지남
-    for d in [6, 19] {
+    // 19 = 8개 묶음 두 번 + 나머지 3개: 묶음 합산과 나머지 처리를 모두 지남.
+    // [40, 20, 64]는 행 묶음 여러 개로 나뉘어 병렬 경로를 지남 (기울기 합이 커서 허용 오차를 넓힘)
+    for (d, lead, tolerance) in [(6, [2, 3], 1e-5), (19, [2, 3], 1e-5), (64, [40, 20], 2e-3)] {
+        let shape = [lead[0], lead[1], d];
         let layer = LayerNorm::new(d);
         layer.gamma.copy_from_slice(&wave(&[d], 0.9, 0.6, 1.2).to_vec());
         layer.beta.copy_from_slice(&wave(&[d], 2.0, 0.0, 0.4).to_vec());
-        let x = wave(&[2, 3, d], 0.3, 0.2, 1.5).requires_grad_(true);
-        let weights = wave(&[2, 3, d], 1.1, 0.0, 0.3);
+        let x = wave(&shape, 0.3, 0.2, 1.5).requires_grad_(true);
+        let weights = wave(&shape, 1.1, 0.0, 0.3);
         let parameters = [&x, &layer.gamma, &layer.beta];
 
         // 같은 식을 기본 연산으로 엮은 것과 값·기울기가 일치
@@ -182,7 +184,7 @@ fn layer_norm_matches_the_composed_formula_and_finite_differences() {
         let forward = || layer.forward(&x).mul(&weights).sum();
         forward().backward();
         for (tensor, expected) in parameters.iter().zip(&expected) {
-            close(&tensor.grad_vec().unwrap(), expected, 1e-5);
+            close(&tensor.grad_vec().unwrap(), expected, tolerance);
             // 유한 차분은 손실이 작은 쪽에서만 (항이 많으면 f32 반올림 잡음이 허용 오차를 넘음)
             if d == 6 {
                 check_gradient(tensor, forward);
@@ -294,8 +296,8 @@ fn batched_matmul_agrees_between_the_parallel_and_single_item_paths() {
 fn weight_gradient_kernel_and_gelu_match_their_reference_formulas() {
     use rustgears::device::cpu::{cpu_matmul, cpu_matmul_tn};
     use rustgears::tensor::shape::transpose2d;
-    // (600, 20, 50)은 구간 분할 경로, (10, 3, 4)는 전치 후 일반 곱 경로
-    for (m, k, n) in [(600, 20, 50), (10, 3, 4)] {
+    // (600, 20, 50)은 구간 분할 경로, (10, 3, 4)는 전치 후 일반 곱 경로, (64, 300, 3)은 좁은 출력 경로
+    for (m, k, n) in [(600, 20, 50), (10, 3, 4), (64, 300, 3)] {
         let a = wave(&[m, k], 0.3, 0.0, 1.0).to_vec();
         let g = wave(&[m, n], 1.7, 0.0, 1.0).to_vec();
         let reference = cpu_matmul(&transpose2d(&a, m, k), &g, k, m, n);
@@ -321,9 +323,10 @@ fn weight_gradient_kernel_and_gelu_match_their_reference_formulas() {
 fn matmul_kernel_matches_a_naive_product_on_every_code_path() {
     use rustgears::device::cpu::{cpu_matmul, cpu_matmul_serial};
     // (35, 300, 1037): B 띠를 모으는 경로 + p 블록 2개 + 남는 행 3개 + 16열 미만의 좁은 띠(13열)
+    // (141, 128, 2070): 병렬 경로의 행·열 구역 분할 (128행 + 12행 구역, 64열 구역 32개 + 22열 구역) + 남는 행 1개
     // (7, 20, 37), (5, 9, 29), (9, 6, 10): 띠를 모으지 않는 경로의 남는 행/좁은 띠 조합
     // (1, 7, 13), (2, 6, 40), (3, 300, 21): 4행 블록 없이 남는 행만 있는 경로 (k가 4의 배수인 경우와 아닌 경우)
-    for (m, k, n) in [(35, 300, 1037), (7, 20, 37), (5, 9, 29), (9, 6, 10), (1, 7, 13), (2, 6, 40), (3, 300, 21)] {
+    for (m, k, n) in [(35, 300, 1037), (141, 128, 2070), (7, 20, 37), (5, 9, 29), (9, 6, 10), (1, 7, 13), (2, 6, 40), (3, 300, 21)] {
         let a = wave(&[m, k], 0.3, 0.0, 1.0).to_vec();
         let b = wave(&[k, n], 1.1, 0.0, 1.0).to_vec();
         let mut naive = vec![0.0f32; m * n];
@@ -333,7 +336,7 @@ fn matmul_kernel_matches_a_naive_product_on_every_code_path() {
             }
         }
         close(&cpu_matmul_serial(&a, &b, m, k, n), &naive, 2e-4);
-        // 병렬 경로는 행을 조각으로 나눌 뿐이므로 같은 값이어야 함 (조각 크기에 따라 합산 순서가 달라 오차만 허용)
+        // 병렬 경로는 출력을 조각이나 구역으로 나눌 뿐이므로 같은 값이어야 함 (합산 순서가 달라 오차만 허용)
         close(&cpu_matmul(&a, &b, m, k, n), &naive, 2e-4);
     }
 }
@@ -367,5 +370,251 @@ fn adam_and_adamw_follow_the_update_formula_across_parallel_chunks() {
             }
         }
         close(&w.to_vec(), &expected, 1e-6);
+    }
+}
+
+#[test]
+fn fast_exp_matches_the_standard_exp_and_its_edge_cases() {
+    // 40_000개: 병렬 조각 경로(32K 이상)를 지남. 범위는 결과가 정규 범위에 드는 [-87, 88]
+    let n = 40_000;
+    let x = Tensor::from_vec((0..n).map(|i| -87.0 + 175.0 * i as f32 / n as f32).collect(), &[n]);
+    for (&got, &v) in x.exp().to_vec().iter().zip(&x.to_vec()) {
+        let want = (v as f64).exp();
+        assert!(((got as f64 - want) / want).abs() <= 2e-7, "exp({v}) = {got}, expected {want}");
+    }
+    let edge = Tensor::from_vec(vec![0.0, 1000.0, -1000.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 88.7], &[7]);
+    let e = edge.exp().to_vec();
+    assert_eq!((e[0], e[1], e[2], e[4], e[5]), (1.0, f32::INFINITY, 0.0, f32::INFINITY, 0.0));
+    assert!(e[3].is_nan() && e[6].is_finite());
+    // 지수 함수를 쓰는 연산의 포화 구간
+    close(&edge.sigmoid().to_vec()[..3], &[0.5, 1.0, 0.0], 0.0);
+}
+
+#[test]
+fn large_elementwise_and_broadcast_results_match_the_small_path() {
+    // 조각 경계(16K 원소)를 넘는 크기에서도 원소별 정의와 같아야 함
+    let n = 150_001;
+    let (a, b) = (wave(&[n], 0.2, 0.0, 3.0), wave(&[n], 1.9, 2.5, 1.0));
+    let (av, bv) = (a.to_vec(), b.to_vec());
+    let expect = |f: fn(f32, f32) -> f32| av.iter().zip(&bv).map(|(&x, &y)| f(x, y)).collect::<Vec<f32>>();
+    close(&a.add(&b).to_vec(), &expect(|x, y| x + y), 0.0);
+    close(&a.sub(&b).to_vec(), &expect(|x, y| x - y), 0.0);
+    close(&a.mul(&b).to_vec(), &expect(|x, y| x * y), 0.0);
+    close(&a.div(&b).to_vec(), &expect(|x, y| x / y), 0.0);
+    close(&a.relu().to_vec(), &av.iter().map(|v| v.max(0.0)).collect::<Vec<f32>>(), 0.0);
+
+    // 단항 연산의 기울기: 큰 입력(조각 여러 개)의 결과가 같은 값을 1만 개씩 나눠 계산한 것과 같아야 함
+    // (log와 sqrt는 양수인 `b` 값으로)
+    type Unary = fn(&Tensor) -> Tensor;
+    let ops: [(Unary, bool); 9] = [
+        (|t| t.neg(), false),
+        (|t| t.exp(), false),
+        (|t| t.log(), true),
+        (|t| t.relu(), false),
+        (|t| t.sigmoid(), false),
+        (|t| t.tanh(), false),
+        (|t| t.sqrt(), true),
+        (|t| t.gelu(), false),
+        (|t| t.abs(), false),
+    ];
+    for (op, positive) in ops {
+        let values = if positive { &bv } else { &av };
+        let grad = |piece: &[f32]| {
+            let t = Tensor::from_vec(piece.to_vec(), &[piece.len()]).requires_grad_(true);
+            op(&t).sum().backward();
+            t.grad_vec().unwrap()
+        };
+        close(&grad(values), &values.chunks(10_000).flat_map(grad).collect::<Vec<f32>>(), 0.0);
+    }
+
+    // 소프트맥스: 행 길이 21(8개 묶음 두 번 + 나머지 5개)이고 조각이 여러 개인 크기
+    let logits = wave(&[200, 10, 21], 0.7, 0.0, 4.0).requires_grad_(true);
+    let weights = wave(&[200, 10, 21], 1.3, 0.0, 1.0);
+    let probs = logits.softmax(-1);
+    probs.mul(&weights).sum().backward();
+    let (mut expect_probs, mut expect_grad) = (Vec::new(), Vec::new());
+    for (row, wr) in logits.to_vec().chunks(21).zip(weights.to_vec().chunks(21)) {
+        let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let total: f32 = row.iter().map(|v| (v - top).exp()).sum();
+        let y: Vec<f32> = row.iter().map(|v| (v - top).exp() / total).collect();
+        let dot: f32 = y.iter().zip(wr).map(|(y, w)| y * w).sum();
+        expect_grad.extend(y.iter().zip(wr).map(|(y, w)| y * (w - dot)));
+        expect_probs.extend(y);
+    }
+    close(&probs.to_vec(), &expect_probs, 1e-6);
+    close(&logits.grad_vec().unwrap(), &expect_grad, 1e-6);
+
+    // [70, 1024] + [1024]: 행 단위 브로드캐스트, [40, 3, 700] * [3, 1]: 블록 단위 브로드캐스트 (둘 다 조각 2개 이상)
+    let (m, bias) = (wave(&[70, 1024], 0.5, 0.0, 1.0), wave(&[1024], 0.9, 0.0, 1.0).requires_grad_(true));
+    let (mv, biasv) = (m.to_vec(), bias.to_vec());
+    let sum = m.add(&bias);
+    close(&sum.to_vec(), &(0..70 * 1024).map(|i| mv[i] + biasv[i % 1024]).collect::<Vec<f32>>(), 0.0);
+    sum.sum().backward();
+    close(&bias.grad_vec().unwrap(), &[70.0; 1024], 0.0);
+
+    let (t, scale) = (wave(&[40, 3, 700], 0.1, 0.0, 1.0), wave(&[3, 1], 0.6, 2.0, 1.0).requires_grad_(true));
+    let (tv, sv) = (t.to_vec(), scale.to_vec());
+    let prod = t.mul(&scale);
+    close(&prod.to_vec(), &(0..40 * 3 * 700).map(|i| tv[i] * sv[(i / 700) % 3]).collect::<Vec<f32>>(), 0.0);
+    let shifted = t.add(&scale);
+    shifted.sum().backward();
+    close(&scale.grad_vec().unwrap(), &[40.0 * 700.0; 3], 0.0);
+}
+
+#[test]
+fn two_by_two_max_pool_matches_the_general_definition() {
+    // (5, 7): 홀수 크기(마지막 행/열 버림)와 짧은 행. (6, 33): 8개씩 묶어 처리하는 구간을 지나고,
+    // 값이 11칸 주기라 모든 창에서 위·아래 줄이 같은 값(첫 위치 선택)이 됨. NaN이 둘인 창은 마지막 NaN을 고름.
+    for (h, w) in [(5, 7), (6, 33)] {
+        let (oh, ow) = (h / 2, w / 2);
+        let mut values: Vec<f32> = (0..2 * 3 * h * w).map(|i| ((i * 37 % 11) as f32) - 5.0).collect();
+        (values[9], values[w + 8]) = (f32::NAN, f32::NAN);
+        (values[w + 20], values[3 * w + 11]) = (100.0, 100.0);
+        let x = Tensor::from_vec(values.clone(), &[2, 3, h, w]).requires_grad_(true);
+        let y = x.max_pool2d(2, 2);
+        assert_eq!(y.shape(), &[2, 3, oh, ow]);
+        let (mut expected, mut picks) = (Vec::new(), Vec::new());
+        for plane in 0..6 {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let (mut best, mut at) = (f32::NEG_INFINITY, 0);
+                    for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        let i = plane * h * w + (2 * oy + dy) * w + 2 * ox + dx;
+                        if values[i] > best || values[i].is_nan() {
+                            (best, at) = (values[i], i);
+                        }
+                    }
+                    expected.push(best);
+                    picks.push(at);
+                }
+            }
+        }
+        for (got, want) in y.to_vec().iter().zip(&expected) {
+            assert!(got == want || (got.is_nan() && want.is_nan()), "{got} != {want}");
+        }
+        y.sum().backward();
+        let mut grad = vec![0.0f32; values.len()];
+        picks.iter().for_each(|&i| grad[i] += 1.0);
+        close(&x.grad_vec().unwrap(), &grad, 0.0);
+    }
+}
+
+#[test]
+fn fast_tanh_matches_the_standard_tanh_and_its_edge_cases() {
+    // 40_000개: 병렬 조각 경로를 지남. [-12, 12]는 다항식 구간(|x| < 0.625)과 지수 구간, 포화 구간을 모두 포함
+    let n = 40_000;
+    let mut values: Vec<f32> = (0..n).map(|i| -12.0 + 24.0 * (i as f32 + 0.5) / n as f32).collect();
+    // 0 근처: 지수 식만 쓰면 상대 오차가 커지는 구간
+    values.extend([1e-3, -1e-3, 1e-6, 3e-10, -1e-20, 1e-38, 0.6249, 0.625, -0.6251]);
+    let x = Tensor::from_vec(values.clone(), &[values.len()]);
+    let y = x.tanh().to_vec();
+    for (&got, &v) in y.iter().zip(&values) {
+        let want = (v as f64).tanh();
+        assert!(((got as f64 - want) / want).abs() <= 5e-7, "tanh({v}) = {got}, expected {want}");
+    }
+    // 홀함수: 부호만 바꾼 입력은 부호만 바뀐 같은 값
+    let mirrored = Tensor::from_vec(values.iter().map(|v| -v).collect(), &[values.len()]).tanh().to_vec();
+    close(&mirrored, &y.iter().map(|v| -v).collect::<Vec<f32>>(), 0.0);
+
+    let edge = Tensor::from_vec(vec![0.0, -0.0, 100.0, -100.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN], &[7]).tanh().to_vec();
+    assert_eq!(&edge[..6], &[0.0, 0.0, 1.0, -1.0, 1.0, -1.0]);
+    assert!(edge[1].is_sign_negative() && edge[6].is_nan());
+}
+
+#[test]
+fn conv_layer_bias_and_large_pool_gradients_match_their_unfused_definitions() {
+    let leaf = |t: &Tensor| Tensor::from_vec(t.to_vec(), t.shape()).requires_grad_(true);
+    // 레이어 쪽(값 `y`, 입력 `x`, 가중치, 편향)과 편향을 따로 더한 쪽의 값·기울기가 같은지 확인
+    let same = |fused: [&Tensor; 4], unfused: [&Tensor; 4]| {
+        fused[0].square().mean().backward();
+        unfused[0].square().mean().backward();
+        close(&fused[0].to_vec(), &unfused[0].to_vec(), 0.0);
+        for (a, b) in fused[1..].iter().zip(&unfused[1..]) {
+            close(&a.grad_vec().unwrap(), &b.grad_vec().unwrap(), 1e-6);
+        }
+    };
+    // Conv2d 레이어는 편향을 합성곱 안에서 더함 (n=3은 병렬, n=1은 순차 경로)
+    for n in [3, 1] {
+        let layer = Conv2d::new(2, 4, 3).padding(1);
+        let x = wave(&[n, 2, 20, 20], 0.4, 0.0, 1.0).requires_grad_(true);
+        let (x2, w2, b2) = (leaf(&x), leaf(&layer.weight), leaf(&layer.bias));
+        let y2 = x2.conv2d(&w2, 1, 1).add(&b2.reshape(&[1, 4, 1, 1]));
+        same([&layer.forward(&x), &x, &layer.weight, &layer.bias], [&y2, &x2, &w2, &b2]);
+    }
+    // 이미지가 크면 순전파를 (이미지, 출력 행 띠) 단위로 나눔: 한 장씩(순차 경로) 계산한 것과 같아야 함
+    // [2, 3, 50, 53] 보폭 1: 16행 띠 3개 + 2행 띠 (16열에 못 미치는 좁은 띠 포함)
+    // [2, 4, 90, 96] 보폭 2: 4행 띠 11개 + 1행 띠
+    for (shape, stride) in [([2, 3, 50, 53], 1), ([2, 4, 90, 96], 2)] {
+        let layer = Conv2d::new(shape[1], 5, 3).stride(stride).padding(1);
+        let x = wave(&shape, 0.6, 0.0, 1.0);
+        let image = |data: &[f32]| layer.forward(&Tensor::from_vec(data.to_vec(), &[1, shape[1], shape[2], shape[3]])).to_vec();
+        let per_image: Vec<f32> = x.to_vec().chunks(shape[1] * shape[2] * shape[3]).flat_map(image).collect();
+        close(&layer.forward(&x).to_vec(), &per_image, 1e-5);
+    }
+    // Linear 레이어도 편향을 행렬 곱 연산 안에서 더함 ([70, 500] -> 600은 병렬 덧셈, [4, 30, 16] -> 5는 순차 덧셈)
+    for (shape, out) in [(vec![70, 500], 600), (vec![4, 30, 16], 5)] {
+        let layer = Linear::new(*shape.last().unwrap(), out);
+        let x = wave(&shape, 0.4, 0.0, 1.0).requires_grad_(true);
+        let bias = layer.bias.as_ref().unwrap();
+        let (x2, w2, b2) = (leaf(&x), leaf(&layer.weight), leaf(bias));
+        let y2 = x2.matmul(&w2).add(&b2);
+        same([&layer.forward(&x), &x, &layer.weight, bias], [&y2, &x2, &w2, &b2]);
+    }
+    // ConvTranspose2d 레이어도 같음
+    let layer = ConvTranspose2d::new(3, 2, 3).stride(2).padding(1).output_padding(1);
+    let x = wave(&[2, 3, 5, 6], 0.4, 0.0, 1.0).requires_grad_(true);
+    let (x2, w2, b2) = (leaf(&x), leaf(&layer.weight), leaf(&layer.bias));
+    let y2 = x2.conv_transpose2d(&w2, 2, 1, 1).add(&b2.reshape(&[1, 2, 1, 1]));
+    same([&layer.forward(&x), &x, &layer.weight, &layer.bias], [&y2, &x2, &w2, &b2]);
+
+    // 전치 합성곱은 배치를 이미지 단위로 병렬 처리: 이미지를 한 장씩(순차 경로) 계산해 모은 것과 같아야 함
+    let x = wave(&[3, 3, 10, 12], 0.2, 0.0, 1.0).requires_grad_(true);
+    let weight = wave(&[3, 2, 3, 3], 1.1, 0.0, 0.5).requires_grad_(true);
+    let y = x.conv_transpose2d(&weight, 2, 1, 1);
+    y.square().sum().backward();
+    let (mut values, mut gx, mut gw) = (Vec::new(), Vec::new(), vec![0.0f32; weight.numel()]);
+    for image in x.to_vec().chunks(3 * 10 * 12) {
+        let (xi, wi) = (Tensor::from_vec(image.to_vec(), &[1, 3, 10, 12]).requires_grad_(true), leaf(&weight));
+        let yi = xi.conv_transpose2d(&wi, 2, 1, 1);
+        yi.square().sum().backward();
+        values.extend(yi.to_vec());
+        gx.extend(xi.grad_vec().unwrap());
+        gw.iter_mut().zip(wi.grad_vec().unwrap()).for_each(|(a, v)| *a += v);
+    }
+    close(&y.to_vec(), &values, 1e-5);
+    close(&x.grad_vec().unwrap(), &gx, 1e-4);
+    close(&weight.grad_vec().unwrap(), &gw, 1e-3);
+
+    // 풀링 역전파는 큰 입력을 평면 묶음으로 나눠 병렬로 흩뿌림: 창이 겹쳐도(k=3, stride=2) 순차 정의와 같아야 함
+    let (n, c, h, w) = (2, 6, 80, 80);
+    let x = wave(&[n, c, h, w], 0.9, 0.0, 1.0).requires_grad_(true);
+    let y = x.max_pool2d(3, 2);
+    let weights = wave(y.shape(), 2.3, 1.5, 1.0);
+    y.mul(&weights).sum().backward();
+    let (values, picks) = rustgears::kernels::max_pool2d(&x.to_vec(), n, c, h, w, 3, 2);
+    assert_eq!(y.to_vec(), values);
+    let mut grad = vec![0.0f32; n * c * h * w];
+    picks.iter().zip(weights.to_vec()).for_each(|(&i, g)| grad[i] += g);
+    close(&x.grad_vec().unwrap(), &grad, 0.0);
+}
+
+/// `im2col`의 빠른 경로(보폭 1, 출력 크기 = 입력 크기)가 정의와 같은 값을 냅니다.
+#[test]
+fn im2col_matches_its_definition_when_the_output_keeps_the_input_size() {
+    // 뒤의 셋은 평면이 커널보다 작아, 밀어낸 복사가 평면을 통째로 벗어나는 경우
+    for (c, h, w, k) in [(3, 5, 7, 3), (2, 6, 4, 5), (1, 4, 4, 1), (2, 1, 1, 3), (1, 1, 3, 5), (1, 2, 1, 5)] {
+        let pad = k / 2;
+        let x = Tensor::randn(&[c * h * w]).to_vec();
+        // 버퍼를 재사용하는 호출자처럼 이전 값이 남아 있는 상태에서 시작
+        let mut cols = vec![7.0f32; c * k * k * h * w];
+        rustgears::kernels::im2col_into(&x, c, h, w, k, 1, pad, h, w, &mut cols);
+        for (i, &v) in cols.iter().enumerate() {
+            let (row, pos) = (i / (h * w), i % (h * w));
+            let iy = (pos / w + row / k % k) as isize - pad as isize;
+            let ix = (pos % w + row % k) as isize - pad as isize;
+            let inside = iy >= 0 && iy < h as isize && ix >= 0 && ix < w as isize;
+            let expected = if inside { x[(row / (k * k) * h + iy as usize) * w + ix as usize] } else { 0.0 };
+            assert_eq!(v, expected, "[{c}, {h}, {w}] k {k}: row {row}, position {pos}");
+        }
     }
 }

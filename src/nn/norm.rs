@@ -2,8 +2,12 @@
 
 use super::Module;
 use crate::autograd;
+use crate::device::cpu::fill_uninit;
 use crate::inference::LayerSpec;
+use crate::tensor::ops::lane_sum;
 use crate::tensor::Tensor;
+use rayon::prelude::*;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 채널 차원(dim 1)을 기준으로 정규화를 수행하는 배치 정규화(Batch Normalization) 레이어.
@@ -369,20 +373,42 @@ impl Module for LayerNorm {
         // 평균·분산·정규화·아핀을 행마다 한 번에 계산하는 융합 연산 (텐서 연산 8개를 엮으면 중간 버퍼가 8개 생김)
         let (d, eps) = (self.dim, self.eps);
         let xd = x.data();
-        let mut y = vec![0.0f32; xd.len()];
-        let mut xhat = vec![0.0f32; xd.len()];
-        let mut inv_std = vec![0.0f32; xd.len() / d];
+        let n = xd.len();
+        // 큰 입력은 행 묶음(약 16K 원소) 단위로 병렬 처리하고, 버퍼는 묶음을 맡은 스레드가 초기화합니다
+        // (`fill_uninit` 참조). 묶음 크기가 고정이라 결과는 스레드 수와 무관합니다.
+        let block = (16 * 1024usize).div_ceil(d);
+        let parallel = n >= 32 * 1024;
+        let (mut y, mut xhat, mut inv_std) = (Vec::with_capacity(n), Vec::with_capacity(n), vec![0.0f32; n / d]);
         {
             let (gamma, beta) = (self.gamma.data(), self.beta.data());
-            for (((yr, hr), xr), inv) in y.chunks_exact_mut(d).zip(xhat.chunks_exact_mut(d)).zip(xd.chunks_exact(d)).zip(&mut inv_std) {
-                let mean = lane_sum(xr, |v| v) / d as f32;
-                let var = lane_sum(xr, |v| (v - mean) * (v - mean)) / d as f32;
-                *inv = 1.0 / (var + eps).sqrt();
-                for j in 0..d {
-                    hr[j] = (xr[j] - mean) * *inv;
-                    yr[j] = hr[j] * gamma[j] + beta[j];
+            let (gamma, beta): (&[f32], &[f32]) = (&gamma, &beta);
+            let work = |yb: &mut [MaybeUninit<f32>], hb: &mut [MaybeUninit<f32>], xb: &[f32], invb: &mut [f32]| {
+                let (yb, hb) = (fill_uninit(yb, 0.0), fill_uninit(hb, 0.0));
+                for (((yr, hr), xr), inv) in yb.chunks_exact_mut(d).zip(hb.chunks_exact_mut(d)).zip(xb.chunks_exact(d)).zip(invb) {
+                    let mean = lane_sum(xr, |v| v) / d as f32;
+                    let var = lane_sum(xr, |v| (v - mean) * (v - mean)) / d as f32;
+                    *inv = 1.0 / (var + eps).sqrt();
+                    for ((((y, h), &x), &g), &b) in yr.iter_mut().zip(hr).zip(xr).zip(gamma).zip(beta) {
+                        *h = (x - mean) * *inv;
+                        *y = *h * g + b;
+                    }
                 }
+            };
+            let (ys, hs) = (&mut y.spare_capacity_mut()[..n], &mut xhat.spare_capacity_mut()[..n]);
+            if parallel {
+                ys.par_chunks_mut(block * d)
+                    .zip(hs.par_chunks_mut(block * d))
+                    .zip(xd.par_chunks(block * d))
+                    .zip(inv_std.par_chunks_mut(block))
+                    .for_each(|(((yb, hb), xb), invb)| work(yb, hb, xb, invb));
+            } else {
+                work(ys, hs, &xd, &mut inv_std);
             }
+        }
+        // SAFETY: `work`가 받은 조각을 모두 초기화했고, 조각들이 `n`개 원소 전체를 덮음
+        unsafe {
+            y.set_len(n);
+            xhat.set_len(n);
         }
         drop(xd);
         let gamma_t = self.gamma.clone();
@@ -394,24 +420,46 @@ impl Module for LayerNorm {
             "LayerNormBackward",
             Box::new(move |g| {
                 let gamma = gamma_t.data();
-                let mut dx = vec![0.0f32; g.len()];
-                let mut dgamma = vec![0.0f32; d];
-                let mut dbeta = vec![0.0f32; d];
-                for (((dxr, gr), hr), &inv) in dx.chunks_exact_mut(d).zip(g.chunks_exact(d)).zip(xhat.chunks_exact(d)).zip(&inv_std) {
-                    // gh = dL/dx̂, dx = (gh - mean(gh) - x̂ * mean(gh * x̂)) / std
-                    let (mut sum_gh, mut sum_ghh) = (0.0f32, 0.0f32);
-                    for j in 0..d {
-                        let gh = gr[j] * gamma[j];
-                        dxr[j] = gh;
-                        sum_gh += gh;
-                        sum_ghh += gh * hr[j];
-                        dgamma[j] += gr[j] * hr[j];
-                        dbeta[j] += gr[j];
+                let gamma: &[f32] = &gamma;
+                // 행 묶음 하나의 `dx`를 채우고, 그 묶음의 (dgamma, dbeta) 부분합을 돌려줌
+                let work = |dxb: &mut [MaybeUninit<f32>], gb: &[f32], hb: &[f32], invb: &[f32]| {
+                    let dxb = fill_uninit(dxb, 0.0);
+                    let (mut dgamma, mut dbeta, mut ghh) = (vec![0.0f32; d], vec![0.0f32; d], vec![0.0f32; d]);
+                    for (((dxr, gr), hr), &inv) in dxb.chunks_exact_mut(d).zip(gb.chunks_exact(d)).zip(hb.chunks_exact(d)).zip(invb) {
+                        // gh = dL/dx̂, dx = (gh - mean(gh) - x̂ * mean(gh * x̂)) / std
+                        let sums = dgamma.iter_mut().zip(&mut dbeta).zip(&mut ghh);
+                        for ((((dx, &g), &h), &gm), ((dg, db), t)) in dxr.iter_mut().zip(gr).zip(hr).zip(gamma).zip(sums) {
+                            *dx = g * gm;
+                            *t = *dx * h;
+                            *dg += g * h;
+                            *db += g;
+                        }
+                        let (mean_gh, mean_ghh) = (lane_sum(dxr, |v| v) / d as f32, lane_sum(&ghh, |v| v) / d as f32);
+                        for (dx, &h) in dxr.iter_mut().zip(hr) {
+                            *dx = (*dx - mean_gh - h * mean_ghh) * inv;
+                        }
                     }
-                    let (mean_gh, mean_ghh) = (sum_gh / d as f32, sum_ghh / d as f32);
-                    for j in 0..d {
-                        dxr[j] = (dxr[j] - mean_gh - hr[j] * mean_ghh) * inv;
-                    }
+                    (dgamma, dbeta)
+                };
+                let mut dx = Vec::with_capacity(n);
+                let dxs = &mut dx.spare_capacity_mut()[..n];
+                let parts: Vec<(Vec<f32>, Vec<f32>)> = if parallel {
+                    dxs.par_chunks_mut(block * d)
+                        .zip(g.par_chunks(block * d))
+                        .zip(xhat.par_chunks(block * d))
+                        .zip(inv_std.par_chunks(block))
+                        .map(|(((dxb, gb), hb), invb)| work(dxb, gb, hb, invb))
+                        .collect()
+                } else {
+                    vec![work(dxs, g, &xhat, &inv_std)]
+                };
+                // SAFETY: `work`가 받은 조각을 모두 초기화했고, 조각들이 `n`개 원소 전체를 덮음
+                unsafe { dx.set_len(n) };
+                // 묶음 순서대로 더함
+                let (mut dgamma, mut dbeta) = (vec![0.0f32; d], vec![0.0f32; d]);
+                for (pg, pb) in parts {
+                    dgamma.iter_mut().zip(pg).for_each(|(a, v)| *a += v);
+                    dbeta.iter_mut().zip(pb).for_each(|(a, v)| *a += v);
                 }
                 vec![Some(dx), Some(dgamma), Some(dbeta)]
             }),
@@ -425,18 +473,6 @@ impl Module for LayerNorm {
     fn name(&self) -> String {
         format!("LayerNorm({})", self.dim)
     }
-}
-
-/// `f(x)`의 합계를 8개 누적기로 나눠 구합니다 (순차 합산과 달리 SIMD로 벡터화됨).
-fn lane_sum(xs: &[f32], f: impl Fn(f32) -> f32) -> f32 {
-    let mut acc = [0.0f32; 8];
-    let (chunks, rest) = xs.as_chunks::<8>();
-    for chunk in chunks {
-        for (a, &v) in acc.iter_mut().zip(chunk) {
-            *a += f(v);
-        }
-    }
-    acc.iter().sum::<f32>() + rest.iter().map(|&v| f(v)).sum::<f32>()
 }
 
 /// 평균 제곱근 레이어 정규화 (Root Mean Square Layer Normalization: RMSNorm).

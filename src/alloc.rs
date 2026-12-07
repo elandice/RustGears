@@ -14,8 +14,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
 
-/// 이 크기 이상의 블록만 재사용합니다 (그보다 작은 블록은 시스템 할당기가 이미 빠름).
-const MIN_BYTES: usize = 64 * 1024;
+/// 이 크기 이상의 블록만 재사용합니다. Windows 힙이 빠른 경로로 처리하는 상한(16KB)에 맞춘 값으로,
+/// 그보다 작은 블록은 시스템 할당기가 이미 빠릅니다 (측정: 64KB 기준일 때 56KB 버퍼를 이미지마다
+/// 할당하는 전치 합성곱 순전파가 0.34ms, 16KB 기준에서 0.17ms).
+const MIN_BYTES: usize = 16 * 1024;
 /// 보관할 수 있는 해제 블록 개수.
 const SLOTS: usize = 512;
 /// 보관 중인 해제 블록의 총량 상한.
@@ -81,7 +83,7 @@ unsafe fn put(ptr: *mut u8, layout: Layout) {
     }
 }
 
-/// 64KB 이상의 해제 블록을 최대 512MB까지 보관했다가 같은 크기 요청에 다시 내주는 전역 할당기.
+/// 16KB 이상의 해제 블록을 최대 512MB까지 보관했다가 같은 크기 요청에 다시 내주는 전역 할당기.
 /// 그 밖의 요청은 모두 시스템 할당기로 넘깁니다. 사용법은 [모듈 문서](self)를 참고하십시오.
 pub struct PooledAllocator;
 

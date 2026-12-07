@@ -47,10 +47,7 @@ impl Module for Linear {
         assert_eq!(*shape.last().unwrap(), self.in_features, "Linear: expected last dim {}, got {:?}", self.in_features, shape);
         // 2차원 이상은 matmul이 앞쪽 차원을 복사 없이 펼쳐 처리 (reshape 왕복 불필요)
         let flat = if shape.len() >= 2 { x.clone() } else { x.reshape(&[1, self.in_features]) };
-        let mut y = flat.matmul(&self.weight);
-        if let Some(b) = &self.bias {
-            y = y.add(b);
-        }
+        let y = flat.linear(&self.weight, self.bias.as_ref());
         if shape.len() >= 2 {
             y
         } else {
@@ -132,8 +129,7 @@ impl Conv2d {
 
 impl Module for Conv2d {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let y = x.conv2d(&self.weight, self.stride, self.padding);
-        y.add(&self.bias.reshape(&[1, self.out_channels, 1, 1]))
+        x.conv2d_bias(&self.weight, Some(&self.bias), self.stride, self.padding)
     }
 
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
@@ -216,8 +212,7 @@ impl ConvTranspose2d {
 
 impl Module for ConvTranspose2d {
     fn forward(&self, x: &Tensor) -> Tensor {
-        x.conv_transpose2d(&self.weight, self.stride, self.padding, self.output_padding)
-            .add(&self.bias.reshape(&[1, self.out_channels, 1, 1]))
+        x.conv_transpose2d_bias(&self.weight, Some(&self.bias), self.stride, self.padding, self.output_padding)
     }
 
     fn named_parameters(&self) -> Vec<(String, Tensor)> {

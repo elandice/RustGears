@@ -148,7 +148,7 @@ fn main() -> Result<(), String> {
 static ALLOC: rustgears::alloc::PooledAllocator = rustgears::alloc::PooledAllocator;
 ```
 
-개발 장비(Ryzen AI 5 PRO 340, Windows 11) 측정: 트랜스포머 블록 학습 스텝 13.6ms → 7.2ms, CNN 학습 스텝 11.4ms → 5.4ms. 해제된 64KB 이상 블록을 최대 512MB까지 보관하며, 다른 전역 할당기(mimalloc 등)를 이미 쓰고 있다면 필요하지 않습니다.
+개발 장비(Ryzen AI 5 PRO 340, Windows 11) 측정: 트랜스포머 블록 학습 스텝 13.6ms → 7.2ms, CNN 학습 스텝 11.4ms → 5.4ms. 해제된 16KB 이상 블록을 최대 512MB까지 보관하며, 다른 전역 할당기(mimalloc 등)를 이미 쓰고 있다면 필요하지 않습니다.
 
 ## 상세 문서
 
