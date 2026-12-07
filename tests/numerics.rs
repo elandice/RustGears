@@ -121,22 +121,23 @@ fn schedulers_follow_their_curves_and_reject_invalid_settings() {
             })
             .collect()
     };
-    close(&lrs(&mut StepLr::new(1.0, 2, 0.5), 4), &[1.0, 0.5, 0.5, 0.25], 1e-6);
-    close(&lrs(&mut ExponentialLr::new(1.0, 0.5), 3), &[0.5, 0.25, 0.125], 1e-6);
-    close(&lrs(&mut CosineAnnealingLr::new(1.0, 4, 0.0), 5), &[0.853_553, 0.5, 0.146_447, 0.0, 0.0], 1e-5);
+    let base = Sgd::new(vec![], 1.0);
+    close(&lrs(&mut StepLr::new(&base, 2, 0.5), 4), &[1.0, 0.5, 0.5, 0.25], 1e-6);
+    close(&lrs(&mut ExponentialLr::new(&base, 0.5), 3), &[0.5, 0.25, 0.125], 1e-6);
+    close(&lrs(&mut CosineAnnealingLr::new(&base, 4, 0.0), 5), &[0.853_553, 0.5, 0.146_447, 0.0, 0.0], 1e-5);
 
-    let mut warmup = WarmupCosineLr::new(1.0, 4, 8);
+    let mut warmup = WarmupCosineLr::new(&base, 4, 8);
     close(&[warmup.current_lr()], &[0.25], 1e-6);
     close(&lrs(&mut warmup, 9), &[0.5, 0.75, 1.0, 1.0, 0.853_553, 0.5, 0.146_447, 0.0, 0.0], 1e-5);
 
     rejects(|| {
-        StepLr::new(1.0, 0, 0.5);
+        StepLr::new(&base, 0, 0.5);
     });
     rejects(|| {
-        CosineAnnealingLr::new(1.0, 0, 0.0);
+        CosineAnnealingLr::new(&base, 0, 0.0);
     });
     rejects(|| {
-        WarmupCosineLr::new(1.0, 10, 5);
+        WarmupCosineLr::new(&base, 10, 5);
     });
 }
 
@@ -349,7 +350,8 @@ fn adam_and_adamw_follow_the_update_formula_across_parallel_chunks() {
     for decoupled in [false, true] {
         let w = wave(&[n], 1.3, 0.5, 1.0).requires_grad_(true);
         let (lr, wd, b1, b2, eps) = (0.01f32, 0.1f32, 0.9f32, 0.999f32, 1e-8f32);
-        let mut opt = if decoupled { AdamW::new(vec![w.clone()], lr, wd) } else { Adam::new(vec![w.clone()], lr).weight_decay(wd) };
+        let mut opt: Box<dyn Optimizer> =
+            if decoupled { Box::new(AdamW::new(vec![w.clone()], lr, wd)) } else { Box::new(Adam::new(vec![w.clone()], lr).weight_decay(wd)) };
         let g = coefficient.to_vec();
         let mut expected = w.to_vec();
         let (mut m, mut v) = (vec![0.0f32; n], vec![0.0f32; n]);
@@ -617,4 +619,89 @@ fn im2col_matches_its_definition_when_the_output_keeps_the_input_size() {
             assert_eq!(v, expected, "[{c}, {h}, {w}] k {k}: row {row}, position {pos}");
         }
     }
+}
+
+#[test]
+fn shape_and_selection_ops_match_reference_values_and_gradients() {
+    let a = Tensor::arange(6).reshape(&[2, 3]).detach().requires_grad_(true);
+    let b = wave(&[2, 2], 0.4, 0.0, 1.0).requires_grad_(true);
+
+    // cat / stack
+    let joined = Tensor::cat(&[&a, &b], 1);
+    assert_eq!(joined.shape(), [2, 5]);
+    close(&joined.to_vec()[..3], &[0.0, 1.0, 2.0], 0.0);
+    close(&joined.to_vec()[5..8], &[3.0, 4.0, 5.0], 0.0);
+    assert_eq!(Tensor::cat(&[&a, &a], 0).to_vec(), [a.to_vec(), a.to_vec()].concat());
+    let stacked = Tensor::stack(&[&a, &a], 0);
+    assert_eq!((stacked.shape(), stacked.at(&[1, 1, 2])), (&[2, 2, 3][..], 5.0));
+    let weights = wave(&[2, 5], 0.9, 0.0, 1.0);
+    let forward = || Tensor::cat(&[&a, &b], 1).mul(&weights).sum();
+    forward().backward();
+    check_gradient(&a, forward);
+    check_gradient(&b, forward);
+    rejects(|| drop(Tensor::cat(&[&a, &b], 0)));
+    rejects(|| drop(Tensor::cat(&[], 0)));
+
+    // narrow / squeeze / view
+    let x = wave(&[2, 3, 4], 0.1, 0.0, 1.0).requires_grad_(true);
+    let middle = x.narrow(1, 1, 2);
+    assert_eq!(middle.shape(), [2, 2, 4]);
+    assert_eq!(middle.at(&[1, 0, 3]), x.at(&[1, 1, 3]));
+    assert_eq!(x.narrow(-1, 3, 1).squeeze(2).shape(), [2, 3]);
+    assert_eq!(x.view(&[-1, 4]).shape(), [6, 4]);
+    assert_eq!(x.view(&[2, -1]).shape(), [2, 12]);
+    let weights = wave(&[2, 2, 4], 1.7, 0.0, 1.0);
+    let forward = || x.narrow(1, 1, 2).mul(&weights).sum();
+    x.zero_grad();
+    forward().backward();
+    check_gradient(&x, forward);
+    rejects(|| drop(x.narrow(1, 2, 2)));
+    rejects(|| drop(x.squeeze(0)));
+    rejects(|| drop(x.view(&[-1, -1])));
+    rejects(|| drop(x.view(&[5, -1])));
+
+    // max / min
+    let m = Tensor::from_slice(&[1.0, 5.0, 2.0, 7.0, 0.0, 3.0], &[2, 3]).requires_grad_(true);
+    assert_eq!(m.max_dim(1, false).to_vec(), [5.0, 7.0]);
+    assert_eq!(m.max_dim(0, true).shape(), [1, 3]);
+    assert_eq!(m.min_dim(-1, false).to_vec(), [1.0, 0.0]);
+    assert_eq!((m.max().item(), m.min().item()), (7.0, 0.0));
+    m.max_dim(1, false).sum().backward();
+    assert_eq!(m.grad_vec().unwrap(), [0.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
+
+    // masked_fill (마스크는 마지막 차원으로 브로드캐스트)
+    let mask = Tensor::from_slice(&[0.0, 1.0, 0.0], &[3]);
+    let filled = m.masked_fill(&mask, f32::NEG_INFINITY);
+    assert_eq!(filled.to_vec(), [1.0, f32::NEG_INFINITY, 2.0, 7.0, f32::NEG_INFINITY, 3.0]);
+    m.zero_grad();
+    m.masked_fill(&mask, 0.0).sum().backward();
+    assert_eq!(m.grad_vec().unwrap(), [1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+    rejects(|| drop(m.masked_fill(&Tensor::zeros(&[2]), 0.0)));
+}
+
+#[test]
+fn display_shows_nested_structure_and_truncates_long_axes() {
+    let small = Tensor::arange(6).reshape(&[2, 3]).detach();
+    assert_eq!(
+        small.to_string(),
+        "tensor([[0.0000, 1.0000, 2.0000],\n        [3.0000, 4.0000, 5.0000]], shape=[2, 3], device=cpu)"
+    );
+    assert_eq!(Tensor::scalar(1.5).to_string(), "tensor(1.5000, shape=[], device=cpu)");
+    assert_eq!(Tensor::zeros(&[0]).to_string(), "tensor([], shape=[0], device=cpu)");
+    let long = Tensor::arange(100).to_string();
+    assert_eq!(long, "tensor([0.0000, 1.0000, 2.0000, ..., 97.0000, 98.0000, 99.0000], shape=[100], device=cpu)");
+}
+
+#[test]
+fn adamw_is_its_own_type_and_schedulers_read_the_optimizer_lr() {
+    let w = Tensor::ones(&[2]).requires_grad_(true);
+    let mut opt: AdamW = AdamW::new(vec![w.clone()], 0.5, 0.0).betas(0.9, 0.99).eps(1e-6);
+    let mut scheduler = StepLr::new(&opt, 1, 0.5);
+    assert_eq!(scheduler.current_lr(), 0.5);
+    w.sum().backward();
+    opt.step();
+    scheduler.step(&mut opt);
+    assert_eq!(opt.lr(), 0.25);
+    assert!(w.to_vec().iter().all(|&v| v < 1.0));
+    assert_eq!(ReduceLROnPlateau::new(&opt).current_lr(), 0.25);
 }

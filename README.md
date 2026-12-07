@@ -8,7 +8,7 @@
 
 | 영역 | 제공 기술 |
 | :--- | :--- |
-| **다차원 텐서 & 브로드캐스팅** | `Tensor` (`Arc` 기반 참조 카운팅), NumPy 스타일 브로드캐스팅, `matmul`/`bmm`, `conv2d`(`im2col`/`col2im`), `max_pool2d`, `permute`/`transpose`/`reshape`, 축 방향 축소(`sum_dim`, `mean_dim`, `var_dim`) |
+| **다차원 텐서 & 브로드캐스팅** | `Tensor` (`Arc` 기반 참조 카운팅), NumPy 스타일 브로드캐스팅, `matmul`/`bmm`, `conv2d`(`im2col`/`col2im`), `max_pool2d`, `permute`/`transpose`/`reshape`/`view`/`squeeze`, 결합·선택(`cat`, `stack`, `narrow`, `masked_fill`), 축 방향 축소(`sum_dim`, `mean_dim`, `var_dim`, `max_dim`, `min_dim`) |
 | **역전파 자동 미분 (Autograd)** | 동적 계산 그래프(`Node`, `BackwardFn`), 위상 정렬(Topological Sort) 역전파, `requires_grad_(true)`, `backward()`, `no_grad(\|\| ...)` 가드 |
 | **학습 장치 선택 (`Device`)** | `Device::Cpu` (`rayon` 멀티코어 Work-Stealing), `Device::Gpu(index)` (`wgpu` Vulkan / DirectX 12 / Metal WGSL Compute Shader + 가상 GPU 폴백), `Device::best_available()`, `tensor.to(dev)`, `model.to(dev)` |
 | **멀티-GPU 데이터 병렬 학습** | `DataParallel` (미니배치 Scatter → 멀티 디바이스 동시 Forward/Backward → **Ring All-Reduce** 그래디언트 동기화 → Optimizer Step & 파라미터 Broadcast) |
@@ -70,6 +70,26 @@ flowchart TB
 
 ---
 
+## 설치
+
+Rust 1.88 이상이 필요합니다. `Cargo.toml`에 추가합니다.
+
+```toml
+[dependencies]
+rustgears = { git = "https://github.com/elandice/RustGears" }
+```
+
+| 설정 | 효과 |
+| :--- | :--- |
+| 기본 (`gpu` feature 켜짐) | `wgpu`로 물리 GPU(Vulkan / DirectX 12 / Metal)를 사용. GPU가 없으면 CPU에서 동작하는 가상 GPU로 자동 폴백 |
+| `default-features = false` | `wgpu`를 빌드하지 않는 CPU 전용. 의존성이 크게 줄어 빌드가 빠름 (`cargo run --no-default-features`도 동일) |
+| 환경 변수 `RUSTGEARS_DISABLE_GPU=1` | 다시 빌드하지 않고 실행 시점에 물리 GPU 탐지를 끔 (모든 `Device::Gpu(i)`가 가상 GPU로 동작) |
+
+```toml
+# CPU 전용
+rustgears = { git = "https://github.com/elandice/RustGears", default-features = false }
+```
+
 ## 빠른 시작 (Quick Start)
 
 ### 1. 예제 바로 실행하기
@@ -96,7 +116,8 @@ cargo run --example modern_features --no-default-features
 ```rust
 use rustgears::prelude::*;
 
-fn main() -> Result<(), String> {
+// 라이브러리의 모든 실패 가능한 API는 rustgears::Error 하나를 반환합니다 (std::io::Error도 `?`로 변환됨).
+fn main() -> rustgears::Result<()> {
     manual_seed(42);
 
     // 1. 학습 장치 결정 (물리 GPU가 있으면 gpu:0, 없으면 cpu 자동 선택)
@@ -154,4 +175,5 @@ static ALLOC: rustgears::alloc::PooledAllocator = rustgears::alloc::PooledAlloca
 
 - 미니배치 로딩·slicing·병렬 학습의 성능 개선과 재현 가능한 측정 결과는 **[docs/MINIBATCH_PERFORMANCE.md](docs/MINIBATCH_PERFORMANCE.md)** 에 정리되어 있습니다.
 - 추가된 다섯 기능의 API, 지원 범위와 분석·보완 결과는 **[docs/NEW_FEATURES.md](docs/NEW_FEATURES.md)** 에 정리되어 있습니다.
+- 이 README와 `docs/USAGE.md`의 Rust 코드 조각은 `cargo test`가 doctest로 컴파일·실행해 검증합니다.
 - 전체 API 레퍼런스, 아키텍처 다이어그램(Autograd 역전파, WGSL GPU 타일링, Ring All-Reduce, NPU 연산자 퓨전 & INT8 양자화 파이프라인), 단계별 사용 가이드는 **[docs/USAGE.md](docs/USAGE.md)** 에 정리되어 있습니다.

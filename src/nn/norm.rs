@@ -335,7 +335,7 @@ impl Module for BatchNorm {
     }
 
     /// 채널별 아핀 변환으로 내보냅니다 (추론 최적화 시 이전 Linear/Conv 레이어와 융합됨).
-    fn export(&self) -> Result<Vec<LayerSpec>, String> {
+    fn export(&self) -> crate::Result<Vec<LayerSpec>> {
         let g = self.gamma.to_vec();
         let b = self.beta.to_vec();
         let rm = self.running_mean.to_vec();

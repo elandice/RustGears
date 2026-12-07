@@ -34,7 +34,7 @@ impl ProgressBar {
     }
 
     /// 진행 단계를 `steps`만큼 증가시키고 화면을 갱신합니다.
-    pub fn inc(&mut self, steps: usize) -> io::Result<()> {
+    pub fn inc(&mut self, steps: usize) -> crate::Result<()> {
         self.position = self.position.saturating_add(steps).min(self.total);
         if self.terminal && (self.last_draw.elapsed() >= Duration::from_millis(100) || self.position == self.total) {
             self.draw(false)?;
@@ -43,7 +43,7 @@ impl ProgressBar {
     }
 
     /// 진행을 100%로 완료하고 줄바꿈을 출력합니다.
-    pub fn finish(&mut self) -> io::Result<()> {
+    pub fn finish(&mut self) -> crate::Result<()> {
         self.position = self.total;
         if self.terminal {
             self.draw(true)?;

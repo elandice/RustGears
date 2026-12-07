@@ -4,6 +4,7 @@ use super::Optimizer;
 
 /// 학습률 스케줄러 트레이트.
 /// `optimizer.step()` 실행 후 에포크 또는 반복 단위마다 [`step`](Self::step)을 호출합니다.
+/// 기준 학습률은 생성 시 넘긴 옵티마이저의 현재 학습률에서 읽습니다 (`torch.optim.lr_scheduler`와 동일).
 pub trait LrScheduler {
     /// 옵티마이저의 학습률을 갱신합니다.
     fn step(&mut self, opt: &mut dyn Optimizer);
@@ -21,8 +22,9 @@ pub struct StepLr {
 }
 
 impl StepLr {
-    /// 기본 학습률, 스텝 주기, 감쇠율을 지정하여 StepLr을 생성합니다.
-    pub fn new(base_lr: f32, step_size: usize, gamma: f32) -> Self {
+    /// 옵티마이저(기준 학습률), 스텝 주기, 감쇠율을 지정하여 StepLr을 생성합니다.
+    pub fn new(opt: &dyn Optimizer, step_size: usize, gamma: f32) -> Self {
+        let base_lr = opt.lr();
         assert!(step_size > 0, "StepLr step_size must be > 0");
         StepLr { base: base_lr, step_size, gamma, t: 0, lr: base_lr }
     }
@@ -46,9 +48,9 @@ pub struct ExponentialLr {
 }
 
 impl ExponentialLr {
-    /// 기본 학습률과 감쇠 계수 `gamma`로 ExponentialLr을 생성합니다.
-    pub fn new(base_lr: f32, gamma: f32) -> Self {
-        ExponentialLr { gamma, lr: base_lr }
+    /// 옵티마이저(기준 학습률)와 감쇠 계수 `gamma`로 ExponentialLr을 생성합니다.
+    pub fn new(opt: &dyn Optimizer, gamma: f32) -> Self {
+        ExponentialLr { gamma, lr: opt.lr() }
     }
 }
 
@@ -72,8 +74,9 @@ pub struct CosineAnnealingLr {
 }
 
 impl CosineAnnealingLr {
-    /// 기본 학습률, 최대 스텝 수 `t_max`, 최저 학습률 `eta_min`을 지정하여 생성합니다.
-    pub fn new(base_lr: f32, t_max: usize, eta_min: f32) -> Self {
+    /// 옵티마이저(기준 학습률), 최대 스텝 수 `t_max`, 최저 학습률 `eta_min`을 지정하여 생성합니다.
+    pub fn new(opt: &dyn Optimizer, t_max: usize, eta_min: f32) -> Self {
+        let base_lr = opt.lr();
         assert!(t_max > 0, "CosineAnnealingLr t_max must be > 0");
         CosineAnnealingLr { base: base_lr, eta_min, t_max, t: 0, lr: base_lr }
     }
@@ -104,8 +107,9 @@ pub struct WarmupCosineLr {
 }
 
 impl WarmupCosineLr {
-    /// 기본 학습률, 웜업 스텝 수, 전체 총 스텝 수를 지정하여 생성합니다.
-    pub fn new(base_lr: f32, warmup: usize, total: usize) -> Self {
+    /// 옵티마이저(기준 학습률), 웜업 스텝 수, 전체 총 스텝 수를 지정하여 생성합니다.
+    pub fn new(opt: &dyn Optimizer, warmup: usize, total: usize) -> Self {
+        let base_lr = opt.lr();
         assert!(warmup <= total, "WarmupCosineLr warmup ({warmup}) must not exceed total ({total})");
         WarmupCosineLr { base: base_lr, warmup, total, t: 0, lr: base_lr / warmup.max(1) as f32 }
     }
@@ -145,8 +149,8 @@ pub struct ReduceLROnPlateau {
 }
 
 impl ReduceLROnPlateau {
-    /// 기본 학습률로 ReduceLROnPlateau 인스턴스를 생성합니다.
-    pub fn new(base_lr: f32) -> Self {
+    /// 옵티마이저의 현재 학습률을 기준으로 ReduceLROnPlateau 인스턴스를 생성합니다.
+    pub fn new(opt: &dyn Optimizer) -> Self {
         ReduceLROnPlateau {
             mode: PlateauMode::Min,
             factor: 0.1,
@@ -157,7 +161,7 @@ impl ReduceLROnPlateau {
             cooldown_counter: 0,
             best: None,
             num_bad_epochs: 0,
-            lr: base_lr,
+            lr: opt.lr(),
         }
     }
 

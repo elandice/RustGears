@@ -1,6 +1,6 @@
 //! Hugging Face Safetensors 가중치 직렬화 및 상호 운용 (네이티브 텐서는 `f32` 저장).
 
-use super::{apply_state_dict, invalid_data, write_atomic};
+use super::{apply_state_dict, at_path, invalid_data, write_atomic};
 use crate::{nn::Module, tensor::Tensor};
 use ::safetensors::tensor::{serialize, Dtype, SafeTensors, TensorView};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -11,7 +11,13 @@ use std::path::Path;
 ///
 /// 텐서의 이름과 레이아웃이 보존됩니다 (RustGears의 Linear 가중치는 `[in, out]`을
 /// 사용하며, PyTorch의 Linear 가중치는 `[out, in]`을 사용합니다).
-pub fn save_safetensors(module: &dyn Module, path: impl AsRef<Path>) -> io::Result<()> {
+pub fn save_safetensors(module: &dyn Module, path: impl AsRef<Path>) -> crate::Result<()> {
+    let path = path.as_ref();
+    at_path(path, save_io(module, path))
+}
+
+/// [`save_safetensors`]의 본체 (경로 없는 io 에러 반환).
+fn save_io(module: &dyn Module, path: &Path) -> io::Result<()> {
     let mut owned = BTreeMap::new();
     for (name, tensor) in module.state_dict() {
         if name == "__metadata__" || owned.contains_key(&name) {
@@ -35,9 +41,9 @@ pub fn save_safetensors(module: &dyn Module, path: impl AsRef<Path>) -> io::Resu
 ///
 /// 외부 모델 가중치를 RustGears에 로드하기 전에 이름 매핑이나 Linear 가중치 전치(`[out, in]` → `[in, out]`)
 /// 등의 전처리를 수행할 때 사용합니다. 지원되지 않는 데이터 타입은 에러로 처리되며 묵시적 캐스팅은 수행되지 않습니다.
-pub fn read_safetensors(path: impl AsRef<Path>) -> io::Result<HashMap<String, Tensor>> {
-    let bytes = std::fs::read(path)?;
-    decode(&bytes, None)
+pub fn read_safetensors(path: impl AsRef<Path>) -> crate::Result<HashMap<String, Tensor>> {
+    let path = path.as_ref();
+    at_path(path, std::fs::read(path).and_then(|bytes| decode(&bytes, None)))
 }
 
 /// 정확한 이름과 형태(Shape)를 기준으로 Safetensors 가중치를 모듈에 로드합니다.
@@ -45,7 +51,13 @@ pub fn read_safetensors(path: impl AsRef<Path>) -> io::Result<HashMap<String, Te
 /// 모델의 기존 디바이스 배치 및 그래디언트 활성화 플래그는 보존됩니다.
 /// 실제 파라미터가 수정되기 전에 모든 텐서의 일치 여부를 미리 검증합니다.
 /// 파일에 포함된 추가적인(모듈에 없는) 텐서는 무시됩니다.
-pub fn load_safetensors(module: &dyn Module, path: impl AsRef<Path>) -> io::Result<()> {
+pub fn load_safetensors(module: &dyn Module, path: impl AsRef<Path>) -> crate::Result<()> {
+    let path = path.as_ref();
+    at_path(path, load_io(module, path))
+}
+
+/// [`load_safetensors`]의 본체 (경로 없는 io 에러 반환).
+pub(super) fn load_io(module: &dyn Module, path: &Path) -> io::Result<()> {
     let names: HashSet<_> = module.state_dict().into_iter().map(|(name, _)| name).collect();
     let bytes = std::fs::read(path)?;
     apply_state_dict(module, &decode(&bytes, Some(&names))?)
@@ -101,6 +113,13 @@ mod tests {
     use crate::nn::{BatchNorm1d, Linear, Sequential};
     use crate::save::{load_state_dict, save_state_dict};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn kind(error: crate::Error) -> io::ErrorKind {
+        match error {
+            crate::Error::Io(e) => e.kind(),
+            crate::Error::Invalid(msg) => panic!("expected an io error, got: {msg}"),
+        }
+    }
 
     fn path(extension: &str) -> std::path::PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -223,7 +242,7 @@ mod tests {
         bytes.extend_from_slice(&0.0f32.to_le_bytes());
         let file = path("rtsc");
         std::fs::write(&file, bytes).unwrap();
-        assert_eq!(load_state_dict(&Linear::no_bias(2, 3), &file).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(kind(load_state_dict(&Linear::no_bias(2, 3), &file).unwrap_err()), io::ErrorKind::InvalidData);
         std::fs::remove_file(file).unwrap();
     }
 
@@ -239,7 +258,7 @@ mod tests {
         bytes.extend_from_slice(&[0; 32]);
         let file = path("rtim");
         std::fs::write(&file, bytes).unwrap();
-        assert_eq!(crate::save::load_inference_layers(&file).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(kind(crate::save::load_inference_layers(&file).unwrap_err()), io::ErrorKind::InvalidData);
         std::fs::remove_file(file).unwrap();
     }
 
@@ -252,7 +271,7 @@ mod tests {
         bytes.extend_from_slice(&0.0f32.to_le_bytes());
         let file = path("rtim");
         std::fs::write(&file, bytes).unwrap();
-        assert_eq!(crate::save::load_inference_layers(&file).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(kind(crate::save::load_inference_layers(&file).unwrap_err()), io::ErrorKind::InvalidData);
         std::fs::remove_file(file).unwrap();
     }
 }

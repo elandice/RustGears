@@ -567,6 +567,7 @@ impl Tensor {
 
     /// `start_dim`부터 마지막 차원까지를 단일 차원으로 평탄화합니다.
     pub fn flatten(&self, start_dim: usize) -> Tensor {
+        assert!(start_dim <= self.ndim(), "flatten: start_dim {start_dim} out of range for shape {:?}", self.shape());
         let mut s: Vec<usize> = self.shape()[..start_dim].to_vec();
         s.push(self.shape()[start_dim..].iter().product());
         self.reshape(&s)
@@ -574,6 +575,7 @@ impl Tensor {
 
     /// 지정된 `dim` 위치에 크기 1인 새로운 차원을 삽입합니다.
     pub fn unsqueeze(&self, dim: usize) -> Tensor {
+        assert!(dim <= self.ndim(), "unsqueeze: dim {dim} out of range for shape {:?}", self.shape());
         let mut s = self.shape().to_vec();
         s.insert(dim, 1);
         self.reshape(&s)
@@ -604,6 +606,7 @@ impl Tensor {
 
     /// 두 차원 `d0`과 `d1`의 축을 맞바꿉니다.
     pub fn transpose(&self, d0: usize, d1: usize) -> Tensor {
+        assert!(d0 < self.ndim() && d1 < self.ndim(), "transpose: dims ({d0}, {d1}) out of range for shape {:?}", self.shape());
         let mut perm: Vec<usize> = (0..self.ndim()).collect();
         perm.swap(d0, d1);
         self.permute(&perm)
@@ -615,7 +618,138 @@ impl Tensor {
         self.transpose(0, 1)
     }
 
-    /// 텐서를 다른 디바이스(CPU/GPU)로 복사합니다 (미분 이력 유지).
+    /// 크기가 1인 `dim` 차원을 제거합니다.
+    pub fn squeeze(&self, dim: usize) -> Tensor {
+        assert!(
+            dim < self.ndim() && self.shape()[dim] == 1,
+            "squeeze: dim {dim} is not a size-1 dimension of shape {:?}",
+            self.shape()
+        );
+        let mut s = self.shape().to_vec();
+        s.remove(dim);
+        self.reshape(&s)
+    }
+
+    /// `-1`을 한 번 쓸 수 있는 [`reshape`](Self::reshape): 그 차원은 나머지 크기로부터 계산합니다 (예: `x.view(&[-1, 4])`).
+    pub fn view(&self, shape: &[isize]) -> Tensor {
+        assert!(
+            shape.iter().all(|&d| d >= -1) && shape.iter().filter(|&&d| d < 0).count() <= 1,
+            "view: dims must be >= 0 with at most one -1, got {shape:?}"
+        );
+        let known: usize = shape.iter().filter(|&&d| d >= 0).map(|&d| d as usize).product();
+        let inferred = self.numel().checked_div(known).unwrap_or(0);
+        let s: Vec<usize> = shape.iter().map(|&d| if d < 0 { inferred } else { d as usize }).collect();
+        self.reshape(&s)
+    }
+
+    /// `dim` 차원에서 `[start, start + len)` 구간을 잘라냅니다 (미분 가능).
+    pub fn narrow(&self, dim: isize, start: usize, len: usize) -> Tensor {
+        let d = self.dim_index(dim);
+        let (outer, size, inner) = shape::split_at_dim(self.shape(), d);
+        assert!(
+            start <= size && len <= size - start,
+            "narrow: start {start} + len {len} exceeds dim {d} of shape {:?}",
+            self.shape()
+        );
+        let x = self.data();
+        let mut out = Vec::with_capacity(outer * len * inner);
+        for o in 0..outer {
+            out.extend_from_slice(&x[(o * size + start) * inner..(o * size + start + len) * inner]);
+        }
+        drop(x);
+        let mut s = self.shape().to_vec();
+        s[d] = len;
+        Tensor::from_op(
+            out,
+            s,
+            self.device(),
+            vec![self.clone()],
+            "NarrowBackward",
+            Box::new(move |g| {
+                let mut gx = vec![0.0; outer * size * inner];
+                let block = len * inner;
+                for o in 0..outer {
+                    gx[(o * size + start) * inner..(o * size + start) * inner + block].copy_from_slice(&g[o * block..(o + 1) * block]);
+                }
+                vec![Some(gx)]
+            }),
+        )
+    }
+
+    /// 텐서들을 `dim` 차원으로 이어 붙입니다 (나머지 차원은 같아야 함, 미분 가능).
+    pub fn cat(tensors: &[&Tensor], dim: isize) -> Tensor {
+        let first = *tensors.first().expect("cat: needs at least one tensor");
+        let d = first.dim_index(dim);
+        let (outer, _, inner) = shape::split_at_dim(first.shape(), d);
+        // sizes[i]: 바깥 블록 하나에서 i번째 텐서가 차지하는 원소 수
+        let mut sizes = Vec::with_capacity(tensors.len());
+        for t in tensors {
+            assert_same_device(first, t, "cat");
+            let matches = t.ndim() == first.ndim() && (0..t.ndim()).all(|i| i == d || t.shape()[i] == first.shape()[i]);
+            assert!(matches, "cat: shape {:?} does not match {:?} outside dim {d}", t.shape(), first.shape());
+            sizes.push(t.shape()[d] * inner);
+        }
+        let total: usize = sizes.iter().sum();
+        let mut out = vec![0.0; outer * total];
+        let mut offset = 0;
+        // 같은 텐서가 두 번 들어와도 안전하도록 한 번에 하나씩만 잠근다
+        for (t, &n) in tensors.iter().zip(&sizes) {
+            let x = t.data();
+            for o in 0..outer {
+                out[o * total + offset..o * total + offset + n].copy_from_slice(&x[o * n..(o + 1) * n]);
+            }
+            offset += n;
+        }
+        let mut s = first.shape().to_vec();
+        s[d] = tensors.iter().map(|t| t.shape()[d]).sum();
+        Tensor::from_op(
+            out,
+            s,
+            first.device(),
+            tensors.iter().map(|&t| t.clone()).collect(),
+            "CatBackward",
+            Box::new(move |g| {
+                let mut offset = 0;
+                sizes
+                    .iter()
+                    .map(|&n| {
+                        let gx = (0..outer).flat_map(|o| &g[o * total + offset..o * total + offset + n]).copied().collect();
+                        offset += n;
+                        Some(gx)
+                    })
+                    .collect()
+            }),
+        )
+    }
+
+    /// 같은 형상의 텐서들을 새 `dim` 차원으로 쌓습니다 (미분 가능).
+    pub fn stack(tensors: &[&Tensor], dim: usize) -> Tensor {
+        let expanded: Vec<Tensor> = tensors.iter().map(|t| t.unsqueeze(dim)).collect();
+        Tensor::cat(&expanded.iter().collect::<Vec<_>>(), dim as isize)
+    }
+
+    /// `mask`가 0이 아닌 위치를 `value`로 채웁니다 (`mask`는 이 텐서의 형상으로 브로드캐스트 가능해야 함, 미분 가능).
+    pub fn masked_fill(&self, mask: &Tensor, value: f32) -> Tensor {
+        assert_same_device(self, mask, "masked_fill");
+        let fits = shape::broadcast_shape(mask.shape(), self.shape()).is_ok_and(|s| s == self.shape());
+        assert!(fits, "masked_fill: mask shape {:?} is not broadcastable to {:?}", mask.shape(), self.shape());
+        let keep: Vec<bool> = {
+            let m = mask.data();
+            shape::broadcast_index_map(mask.shape(), self.shape()).iter().map(|&i| m[i] == 0.0).collect()
+        };
+        let out = self.data().iter().zip(&keep).map(|(&x, &k)| if k { x } else { value }).collect();
+        Tensor::from_op(
+            out,
+            self.shape().to_vec(),
+            self.device(),
+            vec![self.clone()],
+            "MaskedFillBackward",
+            Box::new(move |g| vec![Some(g.iter().zip(&keep).map(|(&g, &k)| if k { g } else { 0.0 }).collect())]),
+        )
+    }
+
+    /// 이 텐서를 `device`에 둔 **새 텐서**를 반환합니다 (원본은 그대로, 미분 이력 유지).
+    /// 이미 그 디바이스에 있으면 같은 텐서를 돌려줍니다. `torch.Tensor.to`와 같은 의미입니다.
     pub fn to(&self, device: Device) -> Tensor {
         if device == self.device() {
             return self.clone();
@@ -698,6 +832,66 @@ impl Tensor {
                 vec![Some(gx)]
             }),
         )
+    }
+
+    /// `dim` 차원을 따라 최댓값을 구합니다 (기울기는 구간마다 첫 최댓값 위치로만 전달).
+    pub fn max_dim(&self, dim: isize, keepdim: bool) -> Tensor {
+        let d = self.dim_index(dim);
+        let (outer, size, inner) = shape::split_at_dim(self.shape(), d);
+        assert!(size > 0, "max_dim: dim {d} of shape {:?} is empty", self.shape());
+        let x = self.data();
+        let mut out = vec![0.0; outer * inner];
+        // arg[k]: k번째 출력의 최댓값이 입력 버퍼에서 놓인 위치
+        let mut arg = vec![0usize; outer * inner];
+        for o in 0..outer {
+            for j in 0..size {
+                let base = (o * size + j) * inner;
+                for i in 0..inner {
+                    let k = o * inner + i;
+                    if j == 0 || x[base + i] > out[k] {
+                        out[k] = x[base + i];
+                        arg[k] = base + i;
+                    }
+                }
+            }
+        }
+        drop(x);
+        let n = self.numel();
+        let mut s = self.shape().to_vec();
+        if keepdim {
+            s[d] = 1;
+        } else {
+            s.remove(d);
+        }
+        Tensor::from_op(
+            out,
+            s,
+            self.device(),
+            vec![self.clone()],
+            "MaxDimBackward",
+            Box::new(move |g| {
+                let mut gx = vec![0.0; n];
+                for (&a, &gv) in arg.iter().zip(g) {
+                    gx[a] += gv;
+                }
+                vec![Some(gx)]
+            }),
+        )
+    }
+
+    /// `dim` 차원을 따라 최솟값을 구합니다.
+    pub fn min_dim(&self, dim: isize, keepdim: bool) -> Tensor {
+        self.neg().max_dim(dim, keepdim).neg()
+    }
+
+    /// 모든 원소 중 최댓값을 스칼라 텐서로 반환합니다.
+    pub fn max(&self) -> Tensor {
+        self.reshape(&[self.numel()]).max_dim(0, false)
+    }
+
+    /// 모든 원소 중 최솟값을 스칼라 텐서로 반환합니다.
+    pub fn min(&self) -> Tensor {
+        self.reshape(&[self.numel()]).min_dim(0, false)
     }
 
     /// 지정한 차원(`dim`)을 따라 평균을 계산합니다.

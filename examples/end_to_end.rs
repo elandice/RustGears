@@ -67,7 +67,7 @@ fn main() {
     let epochs = 35;
     let mut loader = DataLoader::new(&train_ds, 96).shuffle(true).seed(42);
     let mut opt = AdamW::new(dp.parameters(), 0.025, 1e-4);
-    let mut sched = CosineAnnealingLr::new(0.025, epochs, 1e-3);
+    let mut sched = CosineAnnealingLr::new(&opt, epochs, 1e-3);
 
     for epoch in 1..=epochs {
         dp.train();

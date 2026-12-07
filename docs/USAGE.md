@@ -80,6 +80,18 @@ println!("dy/da = {:?}", a.grad().unwrap());
 // 4. 추론/평가 시 그래프 기록 비활성화
 let eval_out = no_grad(|| (&a + &b).relu());
 assert!(!eval_out.requires_grad());
+
+// 5. 결합·선택·형상 연산 (모두 미분 가능)
+let joined = Tensor::cat(&[&a, &b], 1);          // [2, 4]
+let stacked = Tensor::stack(&[&a, &b], 0);       // [2, 2, 2]
+let first_col = joined.narrow(1, 0, 1).squeeze(1); // [2]
+let flat = stacked.view(&[-1, 2]);               // [4, 2], -1은 자동 계산
+let row_max = joined.max_dim(1, false);          // [2]
+let mask = Tensor::from_slice(&[0.0, 1.0, 0.0, 0.0], &[4]);
+let masked = joined.masked_fill(&mask, f32::NEG_INFINITY); // 마스크는 브로드캐스트됨
+
+// 6. 출력은 행렬 구조를 그대로 보여 줍니다 (긴 축은 앞뒤 3칸만 표시)
+println!("{joined}");
 ```
 
 ---
@@ -97,6 +109,14 @@ assert!(!eval_out.requires_grad());
 | `Device::best_available()` | 물리 GPU가 감지되면 `Device::Gpu(0)`, 없으면 `Device::Cpu` 반환 |
 | `Device::parse("gpu:0")` | `"cpu"`, `"gpu"`, `"cuda"`, `"gpu:1"`, `"auto"` 문자열 파싱 |
 | `list_devices()` | 시스템의 CPU 및 감지된 모든 물리 GPU 목록(`DeviceInfo`) 조회 |
+
+디바이스 이동은 PyTorch와 같은 규칙을 따릅니다.
+
+| 호출 | 동작 |
+| :--- | :--- |
+| `tensor.to(dev)` | `dev`에 놓인 **새 텐서**를 반환 (원본 유지, 미분 이력 유지) |
+| `model.to(dev)` | 모델의 파라미터와 버퍼를 **제자리에서** 이동 (반환값 없음) |
+| `Tensor::randn(..).on(dev)` | 방금 만든 텐서의 디바이스를 지정하는 빌더. 이미 공유 중인 텐서라면 `to`처럼 새 텐서를 반환 |
 
 ```mermaid
 flowchart TD
@@ -165,6 +185,58 @@ let encoder = TransformerEncoderLayer::new(
     /* ff_dim  */ 256,
     /* dropout */ 0.1,
 ).causal(true); // GPT 스타일 Causal Mask 활성화
+
+// 3) 커스텀 모듈: forward와 children만 구현하면 파라미터 이름, train()/eval(),
+//    to(device), 저장/로드가 하위 모듈로 자동 전달됩니다.
+struct Residual {
+    body: Linear,
+    drop: Dropout,
+}
+
+impl Module for Residual {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        x + &self.drop.forward(&self.body.forward(x))
+    }
+    fn children(&self) -> Vec<(&str, &dyn Module)> {
+        vec![("body", &self.body), ("drop", &self.drop)]
+    }
+}
+```
+
+### CSV 데이터 불러오기
+
+숫자로 이뤄진 CSV는 `TensorDataset::from_csv`로 바로 데이터셋이 됩니다. 지정한 열이 타깃, 나머지 열이 입력입니다.
+
+```rust,no_run
+use rustgears::prelude::*;
+
+fn main() -> rustgears::Result<()> {
+    // 마지막 열(-1)이 라벨, 첫 줄은 헤더
+    let dataset = TensorDataset::from_csv("iris.csv", -1, true)?;
+    let (train, test) = dataset.train_test_split(0.2, 42);
+    let mut loader = DataLoader::new(&train, 16).shuffle(true);
+    for (x, y) in loader.iter() {
+        println!("{:?} {:?}", x.shape(), y.shape());
+    }
+    let _ = test;
+    Ok(())
+}
+```
+
+### 에러 처리
+
+실패할 수 있는 API(`Device::parse`, `InferenceSession::from_module`, 저장/로드, `ModelCheckpoint::step` 등)는 모두 `rustgears::Result<T>`를 반환합니다. `rustgears::Error`는 `Io`(파일 문제, 메시지에 경로 포함)와 `Invalid`(잘못된 인자·지원하지 않는 구성) 두 가지이며 `std::error::Error`를 구현하므로 `Box<dyn Error>`나 `anyhow`와 `?`로 함께 쓸 수 있습니다. 형상 불일치처럼 호출 코드의 버그는 에러가 아니라 패닉으로 알립니다.
+
+```rust,no_run
+use rustgears::prelude::*;
+
+fn main() -> rustgears::Result<()> {
+    let device: Device = "auto".parse()?;
+    let model = Sequential::new().add(Linear::new(4, 2));
+    model.to(device);
+    save_state_dict(&model, "model.rtsc")?;
+    Ok(())
+}
 ```
 
 ### 4.2 옵티마이저, 그래디언트 클리핑, 학습률 스케줄러 & 얼리스탑 콜백
@@ -176,7 +248,7 @@ let model = Sequential::new().add(Linear::new(10, 32)).add(Relu).add(Linear::new
 let mut opt = AdamW::new(model.parameters(), /* lr */ 1e-3, /* weight_decay */ 1e-2);
 
 // 1) 지표 반응형 스케줄러 (검증 지표 정체 시 자동 감쇠)
-let mut plateau_sched = ReduceLROnPlateau::new(1e-3).factor(0.5).patience(3);
+let mut plateau_sched = ReduceLROnPlateau::new(&opt).factor(0.5).patience(3);
 
 // 2) 얼리스탑 (검증 지표 개선 정체 시 학습 중단 및 최고 성능 시점 가중치 복원)
 let mut early_stopping = EarlyStopping::new(/* patience */ 5)
@@ -390,7 +462,7 @@ RustGears는 두 가지 바이너리 포맷을 제공합니다.
 1. **`RTSC` (`save_state_dict` / `load_state_dict`)**: PyTorch의 `state_dict`처럼 파라미터 및 BatchNorm 러닝 통계(`named_buffers`)를 이름별로 저장하고 복원합니다(재학습/체크포인트용).
 2. **`RTIM` (`save_inference_model` / `load_inference_layers`)**: 모델 구조와 가중치를 함께 직렬화하여, 원본 Rust 모델 타입 정의 없이도 `InferenceSession`에서 즉시 로드해 **NPU / GPU / CPU**에서 실행할 수 있는 배포용 포맷입니다.
 
-```rust
+```rust,no_run
 use rustgears::prelude::*;
 
 let model = Sequential::new()

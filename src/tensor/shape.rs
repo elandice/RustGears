@@ -10,7 +10,7 @@ pub fn strides(shape: &[usize]) -> Vec<usize> {
 }
 
 /// NumPy 스타일 브로드캐스팅 규칙에 따라 두 텐서 형상(`a`, `b`)을 브로드캐스팅한 결과 형상을 계산합니다.
-pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, String> {
+pub fn broadcast_shape(a: &[usize], b: &[usize]) -> crate::Result<Vec<usize>> {
     let n = a.len().max(b.len());
     let mut out = vec![0; n];
     for i in 0..n {
@@ -23,7 +23,7 @@ pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, String> {
         } else if db == 1 {
             da
         } else {
-            return Err(format!("shapes {a:?} and {b:?} are not broadcastable"));
+            return Err(format!("shapes {a:?} and {b:?} are not broadcastable").into());
         };
     }
     Ok(out)
@@ -71,7 +71,11 @@ pub fn reduce_by_map(grad: &[f32], map: &[usize], src_numel: usize) -> Vec<f32> 
 /// 연속된 메모리 버퍼의 차원 축 순서를 주어진 순열(`perm`)에 따라 재배치합니다.
 pub fn permute(data: &[f32], shape: &[usize], perm: &[usize]) -> (Vec<f32>, Vec<usize>) {
     let n = shape.len();
-    assert_eq!(perm.len(), n, "permute: wrong number of dims");
+    let mut seen = vec![false; n];
+    assert!(
+        perm.len() == n && perm.iter().all(|&p| p < n && !std::mem::replace(&mut seen[p], true)),
+        "permute: {perm:?} is not a permutation of 0..{n} (shape {shape:?})"
+    );
     let out_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
     let in_str = strides(shape);
     let eff: Vec<usize> = perm.iter().map(|&p| in_str[p]).collect();

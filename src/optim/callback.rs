@@ -4,7 +4,6 @@ use crate::nn::Module;
 use crate::save::save_state_dict;
 use crate::tensor::Tensor;
 use std::collections::HashMap;
-use std::io;
 use std::path::{Path, PathBuf};
 
 /// 평가 지표의 최적화 목표 방향 열거형
@@ -188,9 +187,9 @@ impl ModelCheckpoint {
     }
 
     /// 평가 점수를 기록하고 조건 충족 시 체크포인트 파일을 저장합니다. 파일이 저장되면 `Ok(true)`를 반환합니다.
-    pub fn step(&mut self, score: f32, model: &dyn Module) -> io::Result<bool> {
+    pub fn step(&mut self, score: f32, model: &dyn Module) -> crate::Result<bool> {
         if !score.is_finite() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "checkpoint score must be finite"));
+            return Err("checkpoint score must be finite".into());
         }
         let is_improved = match self.best_score {
             None => true,

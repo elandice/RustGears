@@ -16,6 +16,11 @@ const STATE_MAGIC: &[u8; 4] = b"RTSC";
 /// RTIM(RustGears Inference Model) 매직 바이트.
 const MODEL_MAGIC: &[u8; 4] = b"RTIM";
 
+/// io 에러 메시지 앞에 파일 경로를 붙여 공통 에러로 바꿉니다 (`ErrorKind`는 유지).
+pub(crate) fn at_path<T>(path: &Path, result: io::Result<T>) -> crate::Result<T> {
+    result.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())).into())
+}
+
 /// 임시 파일을 작성한 뒤 대상 경로로 원자적(Atomic) 교체하여 저장합니다.
 /// 쓰기 도중 에러가 발생해도 기존 파일이 손상되지 않습니다.
 fn write_atomic(path: impl AsRef<Path>, write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>) -> io::Result<()> {
@@ -78,11 +83,12 @@ fn read_f32_vec(r: &mut impl Read) -> io::Result<Vec<f32>> {
 ///
 /// 파일 확장자가 `.safetensors`인 경우 Hugging Face Safetensors 포맷으로 저장되며,
 /// 그 외의 경로는 네이티브 바이너리 포맷(`RTSC`)으로 저장됩니다.
-pub fn save_state_dict(module: &dyn Module, path: impl AsRef<Path>) -> io::Result<()> {
-    if path.as_ref().extension().is_some_and(|ext| ext == "safetensors") {
+pub fn save_state_dict(module: &dyn Module, path: impl AsRef<Path>) -> crate::Result<()> {
+    let path = path.as_ref();
+    if path.extension().is_some_and(|ext| ext == "safetensors") {
         return save_safetensors(module, path);
     }
-    write_atomic(path, |mut w| {
+    let written = write_atomic(path, |mut w| {
         w.write_all(STATE_MAGIC)?;
         let sd = module.state_dict();
         write_u32(&mut w, sd.len() as u32)?;
@@ -97,16 +103,23 @@ pub fn save_state_dict(module: &dyn Module, path: impl AsRef<Path>) -> io::Resul
             write_f32_slice(&mut w, &t.data())?;
         }
         Ok(())
-    })
+    });
+    at_path(path, written)
 }
 
 /// 파일에서 `RTSC` 또는 Safetensors 가중치를 읽어와 일치하는 이름과 형태의 매개변수에 로드합니다.
-pub fn load_state_dict(module: &dyn Module, path: impl AsRef<Path>) -> io::Result<()> {
-    let mut r = BufReader::new(File::open(path.as_ref())?);
+pub fn load_state_dict(module: &dyn Module, path: impl AsRef<Path>) -> crate::Result<()> {
+    let path = path.as_ref();
+    at_path(path, load_state_dict_io(module, path))
+}
+
+/// [`load_state_dict`]의 본체 (경로 없는 io 에러 반환).
+fn load_state_dict_io(module: &dyn Module, path: &Path) -> io::Result<()> {
+    let mut r = BufReader::new(File::open(path)?);
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != STATE_MAGIC {
-        return load_safetensors(module, path);
+        return safetensors::load_io(module, path);
     }
     let count = read_u32(&mut r)? as usize;
     let mut stored = HashMap::new();
@@ -162,14 +175,14 @@ fn apply_state_dict(module: &dyn Module, stored: &HashMap<String, Tensor>) -> io
 }
 
 /// CPU, GPU 또는 NPU 배포를 위해 이식 가능한 추론 전용 모델(`.rtim`)로 내보내어 저장합니다.
-pub fn save_inference_model(module: &dyn Module, path: impl AsRef<Path>) -> Result<(), String> {
-    let layers = module.export()?;
-    save_layers(&layers, path).map_err(|e| e.to_string())
+pub fn save_inference_model(module: &dyn Module, path: impl AsRef<Path>) -> crate::Result<()> {
+    save_layers(&module.export()?, path)
 }
 
 /// 일련의 [`LayerSpec`] 정의들을 바이너리 `RTIM` 파일로 원자적 저장합니다.
-pub fn save_layers(layers: &[LayerSpec], path: impl AsRef<Path>) -> io::Result<()> {
-    write_atomic(path, |mut w| {
+pub fn save_layers(layers: &[LayerSpec], path: impl AsRef<Path>) -> crate::Result<()> {
+    let path = path.as_ref();
+    let written = write_atomic(path, |mut w| {
         w.write_all(MODEL_MAGIC)?;
         write_u32(&mut w, layers.len() as u32)?;
         for l in layers {
@@ -219,11 +232,18 @@ pub fn save_layers(layers: &[LayerSpec], path: impl AsRef<Path>) -> io::Result<(
             }
         }
         Ok(())
-    })
+    });
+    at_path(path, written)
 }
 
 /// `.rtim` 파일에서 이식 가능한 [`LayerSpec`] 레이어 명세 목록을 로드합니다.
-pub fn load_inference_layers(path: impl AsRef<Path>) -> io::Result<Vec<LayerSpec>> {
+pub fn load_inference_layers(path: impl AsRef<Path>) -> crate::Result<Vec<LayerSpec>> {
+    let path = path.as_ref();
+    at_path(path, load_inference_layers_io(path))
+}
+
+/// [`load_inference_layers`]의 본체 (경로 없는 io 에러 반환).
+fn load_inference_layers_io(path: &Path) -> io::Result<Vec<LayerSpec>> {
     let mut r = BufReader::new(File::open(path)?);
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;

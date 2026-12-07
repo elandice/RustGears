@@ -14,6 +14,7 @@ pub mod alloc;
 pub mod autograd;
 pub mod data;
 pub mod device;
+pub mod error;
 pub mod inference;
 pub mod kernels;
 pub mod nn;
@@ -23,11 +24,20 @@ pub mod rng;
 pub mod save;
 pub mod tensor;
 
+pub use error::{Error, Result};
+
+/// README와 docs의 Rust 코드 조각을 `cargo test`가 컴파일·실행하게 합니다 (문서가 API와 어긋나면 테스트 실패).
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[doc = include_str!("../docs/USAGE.md")]
+pub struct DocSnippets;
+
 /// 편리한 일괄 임포트를 위한 프렐류드 모듈 (`use rustgears::prelude::*;`).
 pub mod prelude {
     pub use crate::autograd::{no_grad, NoGradGuard};
     pub use crate::data::{DataLoader, Dataset, PrefetchIter, TensorDataset};
     pub use crate::device::{list_devices, Device};
+    pub use crate::error::Error;
     pub use crate::inference::{ExecutionProvider, InferenceSession, NpuPrecision, NpuProfile};
     pub use crate::nn::loss::{accuracy, bce_with_logits, cross_entropy, cross_entropy_smooth, huber_loss, l1_loss, mse_loss, nll_loss};
     pub use crate::nn::metrics::{confusion_matrix, precision_recall_f1, top_k_accuracy};

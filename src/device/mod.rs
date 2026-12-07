@@ -65,7 +65,7 @@ impl Device {
     }
 
     /// 문자열(`"cpu"`, `"gpu"`, `"cuda"`, `"gpu:1"`, `"auto"` 등)을 파싱하여 디바이스를 생성합니다.
-    pub fn parse(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str) -> crate::Result<Self> {
         let s = s.trim().to_ascii_lowercase();
         match s.as_str() {
             "cpu" => Ok(Device::Cpu),
@@ -73,9 +73,9 @@ impl Device {
             "auto" | "best" => Ok(Self::best_available()),
             _ => {
                 if let Some(rest) = s.strip_prefix("gpu:").or_else(|| s.strip_prefix("cuda:")) {
-                    rest.parse::<usize>().map(Device::Gpu).map_err(|e| format!("invalid gpu ordinal '{rest}': {e}"))
+                    rest.parse::<usize>().map(Device::Gpu).map_err(|e| format!("invalid gpu ordinal '{rest}': {e}").into())
                 } else {
-                    Err(format!("unknown device '{s}' (expected cpu | gpu | gpu:N | auto)"))
+                    Err(format!("unknown device '{s}' (expected cpu | gpu | gpu:N | auto)").into())
                 }
             }
         }
@@ -111,8 +111,8 @@ impl fmt::Display for Device {
 }
 
 impl std::str::FromStr for Device {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    type Err = crate::Error;
+    fn from_str(s: &str) -> crate::Result<Self> {
         Device::parse(s)
     }
 }

@@ -6,6 +6,7 @@ use crate::device::Device;
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 use rayon::prelude::*;
+use std::path::Path;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::thread::{Scope, ScopedJoinHandle};
 
@@ -53,6 +54,49 @@ impl TensorDataset {
             y_shape: y.shape()[1..].to_vec(),
             n: x.shape()[0],
         }
+    }
+
+    /// 숫자로만 이뤄진 CSV 파일을 읽어 데이터셋을 만듭니다.
+    ///
+    /// `target_col` 열이 타깃 `[N]`, 나머지 열이 입력 `[N, 열 수 - 1]`이 됩니다 (음수는 뒤에서부터: `-1` = 마지막 열).
+    /// `has_header`가 참이면 첫 줄을 건너뛰며, 빈 줄은 무시합니다.
+    // shortcut: 따옴표로 감싼 필드와 문자열 열은 지원하지 않음, 필요해지면 csv 크레이트로 교체
+    pub fn from_csv(path: impl AsRef<Path>, target_col: isize, has_header: bool) -> crate::Result<Self> {
+        let path = path.as_ref();
+        let text = crate::save::at_path(path, std::fs::read_to_string(path))?;
+        let (mut x, mut y, mut cols) = (Vec::new(), Vec::new(), 0usize);
+        for (line_no, line) in text.lines().enumerate().skip(has_header as usize) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let at = |msg: String| crate::Error::Invalid(format!("{}:{}: {msg}", path.display(), line_no + 1));
+            let row = line
+                .split(',')
+                .map(|v| v.trim().parse::<f32>().map_err(|e| at(format!("'{}' is not a number ({e})", v.trim()))))
+                .collect::<crate::Result<Vec<f32>>>()?;
+            if cols == 0 {
+                cols = row.len();
+            }
+            if row.len() != cols {
+                return Err(at(format!("expected {cols} columns, found {}", row.len())));
+            }
+            let target = if target_col < 0 { target_col + cols as isize } else { target_col };
+            if target < 0 || target >= cols as isize {
+                return Err(at(format!("target column {target_col} is out of range for {cols} columns")));
+            }
+            for (i, v) in row.into_iter().enumerate() {
+                if i == target as usize {
+                    y.push(v)
+                } else {
+                    x.push(v)
+                }
+            }
+        }
+        if y.is_empty() {
+            return Err(format!("{}: no data rows", path.display()).into());
+        }
+        let n = y.len();
+        Ok(TensorDataset { x, y, x_shape: vec![cols - 1], y_shape: vec![], n })
     }
 
     /// 지정된 테스트 비율(`test_fraction`)과 시드로 데이터셋을 (학습용, 테스트용)으로 분할합니다.

@@ -266,7 +266,7 @@ fn test_early_stopping_and_checkpoint() {
 #[test]
 fn test_reduce_lr_on_plateau_and_gradient_accumulator() {
     let mut opt = Sgd::new(vec![Tensor::zeros(&[2])], 0.1);
-    let mut sched = ReduceLROnPlateau::new(0.1)
+    let mut sched = ReduceLROnPlateau::new(&opt)
         .factor(0.5)
         .patience(2)
         .threshold(1e-3)

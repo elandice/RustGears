@@ -169,8 +169,13 @@ impl Tensor {
         self
     }
 
-    /// 빌더 패턴: 이 텐서의 대상 디바이스를 지정합니다 (복사 없이 메타데이터 변경).
+    /// 빌더 패턴: 방금 만든 텐서의 디바이스를 지정합니다 (복사 없이 메타데이터 변경).
+    /// 이미 쓰고 있는 텐서를 옮길 때는 새 텐서를 돌려주는 [`to`](Self::to)를 쓰십시오.
+    /// 다른 핸들(`clone`)이 같은 텐서를 공유 중이면 그쪽 디바이스가 바뀌지 않도록 [`to`](Self::to)처럼 복사합니다.
     pub fn on(self, device: Device) -> Tensor {
+        if Arc::strong_count(&self.0) > 1 {
+            return self.to(device);
+        }
         self.set_device(device);
         self
     }
@@ -281,6 +286,11 @@ impl Tensor {
 
     /// 다차원 인덱스 위치에 해당하는 원소의 값을 반환합니다.
     pub fn at(&self, idx: &[usize]) -> f32 {
+        assert!(
+            idx.len() == self.ndim() && idx.iter().zip(self.shape()).all(|(i, d)| i < d),
+            "at(): index {idx:?} is out of range for shape {:?}",
+            self.shape()
+        );
         let strides = shape::strides(self.shape());
         let off: usize = idx.iter().zip(&strides).map(|(i, s)| i * s).sum();
         self.data()[off]
@@ -367,7 +377,10 @@ impl Tensor {
 
     /// 행(0번 차원) 인덱스들을 기준으로 부분 선택합니다 (데이터 로딩용, 미분 불가).
     pub fn index_rows(&self, rows: &[usize]) -> Tensor {
-        let row = self.numel() / self.shape()[0].max(1);
+        assert!(self.ndim() > 0, "index_rows requires a batch dimension");
+        let n = self.shape()[0];
+        assert!(rows.iter().all(|&r| r < n), "index_rows: row index out of range for {n} rows (shape {:?})", self.shape());
+        let row = self.numel() / n.max(1);
         let d = self.data();
         let mut out = Vec::with_capacity(rows.len() * row);
         for &r in rows {
@@ -411,12 +424,35 @@ impl fmt::Debug for Tensor {
     }
 }
 
+/// 중첩 대괄호로 값을 출력합니다. 축이 6칸을 넘으면 앞뒤 3칸만 보이고 가운데는 `...`로 줄입니다.
+fn fmt_nested(f: &mut fmt::Formatter<'_>, data: &[f32], shape: &[usize], depth: usize) -> fmt::Result {
+    let Some((&n, rest)) = shape.split_first() else {
+        return write!(f, "{:.4}", data[0]);
+    };
+    let step = data.len() / n.max(1);
+    write!(f, "[")?;
+    for i in 0..n {
+        if n > 6 && (4..n - 3).contains(&i) {
+            continue;
+        }
+        if i > 0 {
+            // 안쪽에 축이 더 있으면 줄을 바꾸고 "tensor(" 폭과 깊이만큼 들여쓴다
+            if rest.is_empty() { write!(f, ", ")? } else { write!(f, ",\n{:w$}", "", w = 7 + depth + 1)? }
+        }
+        if n > 6 && i == 3 {
+            write!(f, "...")?;
+        } else {
+            fmt_nested(f, &data[i * step..(i + 1) * step], rest, depth + 1)?;
+        }
+    }
+    write!(f, "]")
+}
+
 impl fmt::Display for Tensor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let d = self.data();
-        let shown: Vec<String> = d.iter().take(8).map(|v| format!("{v:.4}")).collect();
-        let more = if d.len() > 8 { ", ..." } else { "" };
-        write!(f, "tensor([{}{}], shape={:?}, device={}", shown.join(", "), more, self.shape(), self.device())?;
+        write!(f, "tensor(")?;
+        fmt_nested(f, &self.data(), self.shape(), 0)?;
+        write!(f, ", shape={:?}, device={}", self.shape(), self.device())?;
         if let Some(n) = self.grad_fn() {
             write!(f, ", grad_fn={n}")?;
         } else if self.requires_grad() {

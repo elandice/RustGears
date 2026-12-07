@@ -45,7 +45,7 @@ pub fn cross_entropy_smooth(logits: &Tensor, targets: &Tensor, eps: f32) -> Tens
     assert_eq!(logits.ndim(), 2, "cross_entropy expects logits [N, C], got {:?}", logits.shape());
     let (n, c) = (logits.shape()[0], logits.shape()[1]);
     assert_eq!(targets.numel(), n, "cross_entropy: {} targets for batch of {}", targets.numel(), n);
-    let tg: Vec<usize> = targets.data().iter().map(|&v| v as usize).collect();
+    let tg = super::indices(targets, c, "cross_entropy target");
     let x = logits.data();
     let mut probs = vec![0.0f32; n * c];
     let mut loss = 0.0f32;
@@ -54,7 +54,6 @@ pub fn cross_entropy_smooth(logits: &Tensor, targets: &Tensor, eps: f32) -> Tens
         let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let se: f32 = row.iter().map(|v| (v - mx).exp()).sum();
         let lse = mx + se.ln();
-        assert!(tg[i] < c, "cross_entropy: target {} out of range ({c} classes)", tg[i]);
         for j in 0..c {
             probs[i * c + j] = (row[j] - lse).exp();
             let q = if j == tg[i] { 1.0 - eps + eps / c as f32 } else { eps / c as f32 };
@@ -90,8 +89,7 @@ pub fn nll_loss(log_probs: &Tensor, targets: &Tensor) -> Tensor {
     assert_eq!(log_probs.ndim(), 2, "nll_loss expects log-probabilities [N, C], got {:?}", log_probs.shape());
     let (n, c) = (log_probs.shape()[0], log_probs.shape()[1]);
     assert_eq!(targets.numel(), n, "nll_loss: {} targets for batch of {}", targets.numel(), n);
-    let tg: Vec<usize> = targets.data().iter().map(|&v| v as usize).collect();
-    assert!(tg.iter().all(|&t| t < c), "nll_loss: target out of range ({c} classes)");
+    let tg = super::indices(targets, c, "nll_loss target");
     let lp = log_probs.data();
     let loss = -tg.iter().enumerate().map(|(i, &t)| lp[i * c + t]).sum::<f32>() / n as f32;
     drop(lp);
@@ -134,6 +132,6 @@ pub fn bce_with_logits(logits: &Tensor, targets: &Tensor) -> Tensor {
 pub fn accuracy(logits: &Tensor, targets: &Tensor) -> f32 {
     let pred = logits.argmax();
     let tg = targets.data();
-    let correct = pred.iter().zip(tg.iter()).filter(|(p, t)| **p == **t as usize).count();
+    let correct = pred.iter().zip(tg.iter()).filter(|(p, t)| **p as f32 == **t).count();
     correct as f32 / pred.len().max(1) as f32
 }

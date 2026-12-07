@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.88"
 description = "A PyTorch/TensorFlow-style machine learning library written in Rust (autograd, nn, optim, GPU via wgpu, data-parallel, NPU inference)"
 license = "MIT"
+repository = "https://github.com/elandice/RustGears"
 readme = "README.md"
 
 [features]

@@ -24,7 +24,7 @@ impl ModelEMA {
 
     /// 현재 모델 가중치를 기반으로 지수 이동 평균을 갱신합니다:
     /// `average = decay * average + (1 - decay) * current`.
-    pub fn update(&mut self, model: &dyn Module) -> Result<(), String> {
+    pub fn update(&mut self, model: &dyn Module) -> crate::Result<()> {
         let current = self.matching_state(model)?;
         let decay = self.decay;
         let one_minus_decay = 1.0 - decay;
@@ -43,7 +43,7 @@ impl ModelEMA {
     }
 
     /// 계산된 EMA 가중치를 호환되는 평가 모델로 복사합니다 (디바이스 및 기울기 설정 보존).
-    pub fn copy_to(&self, model: &dyn Module) -> Result<(), String> {
+    pub fn copy_to(&self, model: &dyn Module) -> crate::Result<()> {
         let target = self.matching_state(model)?;
         for ((_, average), tensor) in self.state.iter().zip(target) {
             if average.id() == tensor.id() {
@@ -67,7 +67,7 @@ impl ModelEMA {
     }
 
     /// 모델의 state_dict와 EMA 상태의 이름 및 형상이 일치하는지 검증합니다.
-    fn matching_state(&self, model: &dyn Module) -> Result<Vec<Tensor>, String> {
+    fn matching_state(&self, model: &dyn Module) -> crate::Result<Vec<Tensor>> {
         let state = model.state_dict();
         if state.len() == self.state.len()
             && state
@@ -88,7 +88,7 @@ impl ModelEMA {
             .map(|(name, average)| {
                 let tensor = by_name.remove(name).ok_or_else(|| format!("ModelEMA: missing state '{name}'"))?;
                 if tensor.shape() != average.shape() {
-                    return Err(format!("ModelEMA: shape mismatch for '{name}'"));
+                    return Err(format!("ModelEMA: shape mismatch for '{name}'").into());
                 }
                 Ok(tensor)
             })

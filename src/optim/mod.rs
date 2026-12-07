@@ -163,14 +163,39 @@ impl Adam {
 }
 
 /// AdamW 옵티마이저: L2 정규화 대신 분리된 가중치 감쇠(Decoupled Weight Decay)를 적용한 Adam (Loshchilov & Hutter, 2019).
-pub struct AdamW;
+pub struct AdamW(Adam);
 
 impl AdamW {
-    #[allow(clippy::new_ret_no_self)]
-    pub fn new(params: Vec<Tensor>, lr: f32, weight_decay: f32) -> Adam {
+    /// 파라미터 목록, 학습률, 분리된 가중치 감쇠 계수로 새 AdamW 옵티마이저를 생성합니다.
+    pub fn new(params: Vec<Tensor>, lr: f32, weight_decay: f32) -> Self {
         let mut a = Adam::new(params, lr).weight_decay(weight_decay);
         a.decoupled = true;
-        a
+        AdamW(a)
+    }
+
+    /// 모멘텀 계수 beta1, beta2를 설정합니다 (기본값: 0.9, 0.999).
+    pub fn betas(self, b1: f32, b2: f32) -> Self {
+        AdamW(self.0.betas(b1, b2))
+    }
+
+    /// 수치적 안정성을 위한 epsilon 값을 설정합니다 (기본값: 1e-8).
+    pub fn eps(self, eps: f32) -> Self {
+        AdamW(self.0.eps(eps))
+    }
+}
+
+impl Optimizer for AdamW {
+    fn step(&mut self) {
+        self.0.step()
+    }
+    fn params(&self) -> &[Tensor] {
+        self.0.params()
+    }
+    fn lr(&self) -> f32 {
+        self.0.lr()
+    }
+    fn set_lr(&mut self, lr: f32) {
+        self.0.set_lr(lr)
     }
 }
 

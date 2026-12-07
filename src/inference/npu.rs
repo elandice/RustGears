@@ -311,6 +311,7 @@ impl NpuProgram {
             let mut macs = 0u64;
             match op {
                 NpuOp::FusedLinear { in_features, out_features, weight_t, bias, act } => {
+                    assert_eq!(shape.last(), Some(in_features), "NPU Linear: expected last dim {in_features}, got shape {shape:?}");
                     let rows = data.len() / *in_features;
                     macs = (rows * *in_features * *out_features) as u64;
                     data = match weight_t {
@@ -323,8 +324,11 @@ impl NpuProgram {
                     *shape.last_mut().unwrap() = *out_features;
                 }
                 NpuOp::FusedConv2d { in_channels, out_channels, kernel, stride, padding, weight, bias, act } => {
+                    assert!(
+                        shape.len() == 4 && shape[1] == *in_channels,
+                        "NPU Conv2d: expected input [N, {in_channels}, H, W], got shape {shape:?}"
+                    );
                     let (n, c, h, w) = (shape[0], shape[1], shape[2], shape[3]);
-                    debug_assert_eq!(c, *in_channels);
                     let oh = kernels::out_size(h, *kernel, *stride, *padding);
                     let ow = kernels::out_size(w, *kernel, *stride, *padding);
                     let l = oh * ow;

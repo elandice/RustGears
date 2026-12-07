@@ -1,5 +1,4 @@
 use rustgears::prelude::*;
-use std::io::ErrorKind;
 
 struct State(Vec<(String, Tensor)>);
 
@@ -20,7 +19,7 @@ fn checkpoint_retries_after_failed_save_and_rejects_nonfinite_scores() {
     let path = directory.join("model.rtsc");
     let model = State(vec![("weight".into(), Tensor::ones(&[2]))]);
     let mut checkpoint = ModelCheckpoint::new(&path);
-    assert_eq!(checkpoint.step(f32::NAN, &model).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert!(matches!(checkpoint.step(f32::NAN, &model), Err(Error::Invalid(_))));
     assert_eq!(checkpoint.best_score(), None);
     assert!(checkpoint.step(1.0, &model).is_err());
     assert_eq!(checkpoint.best_score(), None);
@@ -28,7 +27,7 @@ fn checkpoint_retries_after_failed_save_and_rejects_nonfinite_scores() {
     assert!(checkpoint.step(1.0, &model).unwrap());
     assert!(path.exists());
     for score in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert_eq!(checkpoint.step(score, &model).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert!(matches!(checkpoint.step(score, &model), Err(Error::Invalid(_))));
         assert_eq!(checkpoint.best_score(), Some(1.0));
     }
     assert!(!checkpoint.step(1.0, &model).unwrap());

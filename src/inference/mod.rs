@@ -152,7 +152,7 @@ pub struct InferenceSession {
 
 impl InferenceSession {
     /// `model`의 가중치를 추출하고 지정된 `provider`에 맞게 컴파일합니다.
-    pub fn from_module(model: &dyn Module, provider: ExecutionProvider) -> Result<Self, String> {
+    pub fn from_module(model: &dyn Module, provider: ExecutionProvider) -> crate::Result<Self> {
         let layers = model.export()?;
         Ok(Self::from_layers(layers, provider))
     }

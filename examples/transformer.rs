@@ -46,14 +46,15 @@ impl Module for SortTransformer {
         self.head.forward(&h)
     }
 
-    /// 계층적 파라미터 이름을 지정하여 반환합니다.
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        let mut v = rustgears::nn::prefixed("tok_emb", self.tok_emb.named_parameters());
-        v.extend(rustgears::nn::prefixed("pos_emb", self.pos_emb.named_parameters()));
-        v.extend(rustgears::nn::prefixed("block", self.block.named_parameters()));
-        v.extend(rustgears::nn::prefixed("ln", self.ln.named_parameters()));
-        v.extend(rustgears::nn::prefixed("head", self.head.named_parameters()));
-        v
+    /// 하위 모듈을 나열하면 파라미터 이름, 학습/평가 모드, 디바이스 이동이 자동으로 전달됩니다.
+    fn children(&self) -> Vec<(&str, &dyn Module)> {
+        vec![
+            ("tok_emb", &self.tok_emb),
+            ("pos_emb", &self.pos_emb),
+            ("block", &self.block),
+            ("ln", &self.ln),
+            ("head", &self.head),
+        ]
     }
 }
 

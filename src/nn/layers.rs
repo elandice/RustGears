@@ -67,7 +67,7 @@ impl Module for Linear {
         format!("Linear({}, {})", self.in_features, self.out_features)
     }
 
-    fn export(&self) -> Result<Vec<LayerSpec>, String> {
+    fn export(&self) -> crate::Result<Vec<LayerSpec>> {
         Ok(vec![LayerSpec::Linear {
             in_features: self.in_features,
             out_features: self.out_features,
@@ -143,7 +143,7 @@ impl Module for Conv2d {
         )
     }
 
-    fn export(&self) -> Result<Vec<LayerSpec>, String> {
+    fn export(&self) -> crate::Result<Vec<LayerSpec>> {
         Ok(vec![LayerSpec::Conv2d {
             in_channels: self.in_channels,
             out_channels: self.out_channels,
@@ -266,7 +266,7 @@ impl Module for MaxPool2d {
     fn name(&self) -> String {
         format!("MaxPool2d(k={}, s={})", self.kernel, self.stride)
     }
-    fn export(&self) -> Result<Vec<LayerSpec>, String> {
+    fn export(&self) -> crate::Result<Vec<LayerSpec>> {
         Ok(vec![LayerSpec::MaxPool2d { kernel: self.kernel, stride: self.stride }])
     }
 }
@@ -281,7 +281,7 @@ impl Module for Flatten {
     fn name(&self) -> String {
         "Flatten".into()
     }
-    fn export(&self) -> Result<Vec<LayerSpec>, String> {
+    fn export(&self) -> crate::Result<Vec<LayerSpec>> {
         Ok(vec![LayerSpec::Flatten])
     }
 }
@@ -296,7 +296,7 @@ impl Module for Identity {
     fn name(&self) -> String {
         "Identity".into()
     }
-    fn export(&self) -> Result<Vec<LayerSpec>, String> {
+    fn export(&self) -> crate::Result<Vec<LayerSpec>> {
         Ok(vec![])
     }
 }
@@ -316,7 +316,7 @@ macro_rules! activation {
             fn name(&self) -> String {
                 stringify!($name).into()
             }
-            fn export(&self) -> Result<Vec<LayerSpec>, String> {
+            fn export(&self) -> crate::Result<Vec<LayerSpec>> {
                 Ok(vec![LayerSpec::Activation($act)])
             }
         }
@@ -350,7 +350,7 @@ impl Module for LeakyRelu {
     fn name(&self) -> String {
         format!("LeakyReLU({})", self.0)
     }
-    fn export(&self) -> Result<Vec<LayerSpec>, String> {
+    fn export(&self) -> crate::Result<Vec<LayerSpec>> {
         Ok(vec![LayerSpec::Activation(Activation::LeakyRelu(self.0))])
     }
 }
@@ -365,7 +365,7 @@ impl Module for Softmax {
     fn name(&self) -> String {
         "Softmax".into()
     }
-    fn export(&self) -> Result<Vec<LayerSpec>, String> {
+    fn export(&self) -> crate::Result<Vec<LayerSpec>> {
         Ok(vec![LayerSpec::Softmax])
     }
 }
@@ -402,7 +402,7 @@ impl Module for Dropout {
     fn set_training(&self, t: bool) {
         self.training.store(t, Ordering::Relaxed);
     }
-    fn export(&self) -> Result<Vec<LayerSpec>, String> {
+    fn export(&self) -> crate::Result<Vec<LayerSpec>> {
         Ok(vec![]) // 추론 시에는 아무런 연산도 하지 않음(Identity)
     }
 }
@@ -430,12 +430,11 @@ impl Embedding {
 impl Module for Embedding {
     /// `ids`: 임의 형태의 정수형 텐서 -> 결과 형태: `ids.shape + [dim]`.
     fn forward(&self, ids: &Tensor) -> Tensor {
-        let idx: Vec<usize> = ids.data().iter().map(|&v| v as usize).collect();
         let (v, d) = (self.num_embeddings, self.dim);
+        let idx = super::indices(ids, v, "Embedding");
         let w = self.weight.data();
         let mut out = Vec::with_capacity(idx.len() * d);
         for &i in &idx {
-            assert!(i < v, "Embedding: index {i} out of range ({v})");
             out.extend_from_slice(&w[i * d..(i + 1) * d]);
         }
         drop(w);
